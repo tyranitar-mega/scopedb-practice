@@ -413,9 +413,10 @@ impl ProbeContext {
                 "Statements: read + Tables(target, scopedb.system.columns): read",
             ),
             (
-                "query system.statements",
-                "FROM scopedb.system.statements SELECT statement_id, status LIMIT 5".to_string(),
-                "Statements: read + Tables(scopedb.system.statements): read",
+                "query system.tables",
+                "FROM scopedb.system.tables SELECT database_name, schema_name, table_name LIMIT 5"
+                    .to_string(),
+                "Statements: read + Tables(scopedb.system.tables): read",
             ),
         ] {
             rec.run_sdk(
@@ -480,20 +481,36 @@ impl ProbeContext {
             )
             .await;
 
-        let view_to_probe = schema_snapshot
-            .as_ref()
-            .and_then(|snap| snap.definition.views.first().map(|v| v.name.clone()))
-            .unwrap_or_else(|| self.config.probe_view.clone());
-
-        let catalog_view = self.client.catalog().view(db, schema, &view_to_probe);
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "catalog view get",
-            "Client::catalog().view(db, schema, view).get()",
-            "Catalog: read",
-            catalog_view.get(),
-        )
-        .await;
+        if let Some(snap) = &schema_snapshot {
+            if let Some(view) = snap.definition.views.first() {
+                let catalog_view = self.client.catalog().view(db, schema, &view.name);
+                rec.run_sdk(
+                    ProbeScope::Readonly,
+                    "catalog view get",
+                    "Client::catalog().view(db, schema, view).get()",
+                    "Catalog: read",
+                    catalog_view.get(),
+                )
+                .await;
+            } else {
+                println!(
+                    "[SKIP] [readonly] catalog view get (Client::catalog().view(db, schema, view).get()) | no views in {db}.{schema}"
+                );
+            }
+        } else {
+            let catalog_view = self
+                .client
+                .catalog()
+                .view(db, schema, &self.config.probe_view);
+            rec.run_sdk(
+                ProbeScope::Readonly,
+                "catalog view get",
+                "Client::catalog().view(db, schema, view).get()",
+                "Catalog: read",
+                catalog_view.get(),
+            )
+            .await;
+        }
 
         let dry_run_table = table_snapshot
             .as_ref()
@@ -515,13 +532,12 @@ impl ProbeContext {
         )
         .await;
 
-        let probe_catalog = self.probe_table.catalog();
         rec.run_sdk(
             ProbeScope::Readonly,
-            "catalog probe table delete dry-run preview",
-            "Catalog::table(probe).delete(dry_run=true) (DELETE /v1/catalog/...?dry_run=true)",
+            "catalog target table delete dry-run preview",
+            "Table::catalog().delete(dry_run=true) (DELETE /v1/catalog/...?dry_run=true)",
             "Catalog: write (proxy gates all PUT/DELETE regardless of dry_run)",
-            probe_catalog.delete(CatalogOptions {
+            catalog_table.delete(CatalogOptions {
                 dry_run: true,
                 allow_destructive: true,
                 ..Default::default()
@@ -718,7 +734,7 @@ impl ProbeContext {
 
         let probe_view_def = CatalogView {
             name: probe_view_name.clone(),
-            statement: "VALUES (1, 'probe') SELECT $0 AS id, $1 AS note".to_string(),
+            statement: format!("FROM {probe_ident} SELECT id, note"),
             comment: Some("scopedb-practice permission probe view".to_string()),
         };
         let probe_view_res = self.client.catalog().view(db, schema, probe_view_name);

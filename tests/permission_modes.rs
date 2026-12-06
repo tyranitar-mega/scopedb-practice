@@ -308,6 +308,18 @@ async fn readonly_mode_executes_all_read_queries_and_catalog_apis() {
             .iter()
             .all(|r| r.scope == ProbeScope::Readonly)
     );
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|r| r.name == "query system.tables" && r.passed())
+    );
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|r| r.name == "catalog view get" && r.passed())
+    );
 }
 
 #[tokio::test]
