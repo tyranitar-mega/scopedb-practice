@@ -43,6 +43,10 @@ All optional settings are passed via command-line arguments:
 | `--batch-bytes <BYTES>` | `4194304` (4 MiB) | Target NDJSON payload size per batch (`AppendStreamBuilder::target_batch_bytes`). |
 | `--max-batch-rows <ROWS>` | `200000` | Maximum rows per HTTP batch (`AppendStreamBuilder::max_batch_rows`). |
 | `--flush-interval <DURATION>` | `1s` | Maximum delay before dispatching a buffered batch, e.g. `500ms`, `1s`, `2s` (`AppendStreamBuilder::flush_interval`). |
+| `--test-mode <MODE>` | *(unset)* | Run API key permission test mode instead of bulk import: `readonly`, `writeonly`, or `all`. |
+| `--probe-table <NAME>` | `events_perm_probe` | Scratch table name used by DDL and catalog mutation probes in `--test-mode`. |
+| `--probe-view <NAME>` | `events_perm_probe_view` | Scratch view name used by catalog probes in `--test-mode`. |
+| `--pace-ms <MS>` | `0` | Optional delay in milliseconds between API probes in `--test-mode`. |
 | `--write-path <PATH>` | `both` | *(For `examples/basic_ingest.rs` only)* Write path to execute: `ingest`, `append`, or `both`. |
 
 ## Usage
@@ -76,6 +80,24 @@ export SCOPEDB_ENDPOINT="https://<your-workspace-endpoint>"
 export SCOPEDB_API_KEY="<your-api-key>"
 
 cargo run --example basic_ingest -- --write-path both
+```
+
+### 3. API Key Permission Test Mode (`--test-mode`)
+
+Exercises queries and SDK-supported APIs (plus the `/v1/ingest`, `/v1/databases/.../rows`, and `/v1/databases` HTTP paths) under `readonly`, `writeonly`, or `all` mode, continues through failures, and prints every failed API with its HTTP status, error code, and message:
+
+```bash
+export SCOPEDB_ENDPOINT="https://<your-workspace-endpoint>"
+export SCOPEDB_API_KEY="<your-api-key>"
+
+# Read-only queries, metadata statements, and catalog reads (+ dry-run preview checks)
+cargo run -- --test-mode readonly
+
+# Write-only table append/stream, /v1/ingest, INSERT, cancel, DDL, and catalog write/delete
+cargo run -- --test-mode writeonly
+
+# All readonly + writeonly + combined read+write checks
+cargo run -- --test-mode all --pace-ms 200
 ```
 
 ## What the Program Does

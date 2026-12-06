@@ -1417,6 +1417,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
+ "zstd 0.13.3",
 ]
 
 [[package]]

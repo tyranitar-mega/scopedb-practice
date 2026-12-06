@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod test_mode;
+
 use std::env;
 use std::error::Error;
 use std::fs::File;
@@ -31,9 +33,18 @@ use scopedb_client::Table;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 
+pub use test_mode::ProbeFailure;
+pub use test_mode::ProbeResult;
+pub use test_mode::ProbeScope;
+pub use test_mode::TestMode;
+pub use test_mode::TestModeReport;
+pub use test_mode::run_permission_tests;
+
 pub const DEFAULT_DATABASE: &str = "scopedb";
 pub const DEFAULT_SCHEMA: &str = "public";
 pub const DEFAULT_TABLE: &str = "events";
+pub const DEFAULT_PROBE_TABLE: &str = "events_perm_probe";
+pub const DEFAULT_PROBE_VIEW: &str = "events_perm_probe_view";
 pub const DEFAULT_BULK_ROWS: usize = 10_000;
 pub const DEFAULT_BACKUP_FILE: &str = "events.ndjson";
 pub const DEFAULT_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -116,6 +127,36 @@ pub struct CliArgs {
         help = "Maximum flush delay (e.g. 500ms, 1s, 2s)"
     )]
     pub flush_interval: Duration,
+
+    #[arg(
+        long,
+        value_enum,
+        help = "Run API key permission test suite (readonly, writeonly, or all)"
+    )]
+    pub test_mode: Option<TestMode>,
+
+    #[arg(
+        long,
+        default_value = DEFAULT_PROBE_TABLE,
+        value_parser = parse_non_empty_string,
+        help = "Scratch table name for DDL/catalog write probes in --test-mode"
+    )]
+    pub probe_table: String,
+
+    #[arg(
+        long,
+        default_value = DEFAULT_PROBE_VIEW,
+        value_parser = parse_non_empty_string,
+        help = "Scratch view name for catalog probes in --test-mode"
+    )]
+    pub probe_view: String,
+
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Optional delay in milliseconds between API probes in --test-mode"
+    )]
+    pub pace_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +171,10 @@ pub struct Config {
     pub batch_bytes: usize,
     pub max_batch_rows: usize,
     pub flush_interval: Duration,
+    pub test_mode: Option<TestMode>,
+    pub probe_table: String,
+    pub probe_view: String,
+    pub pace: Duration,
 }
 
 impl Config {
@@ -154,6 +199,10 @@ impl Config {
             batch_bytes: DEFAULT_BATCH_BYTES,
             max_batch_rows: DEFAULT_MAX_BATCH_ROWS,
             flush_interval: DEFAULT_FLUSH_INTERVAL,
+            test_mode: None,
+            probe_table: DEFAULT_PROBE_TABLE.to_string(),
+            probe_view: DEFAULT_PROBE_VIEW.to_string(),
+            pace: Duration::ZERO,
         })
     }
 
@@ -185,6 +234,10 @@ impl Config {
             batch_bytes: cli.batch_bytes,
             max_batch_rows: cli.max_batch_rows,
             flush_interval: cli.flush_interval,
+            test_mode: cli.test_mode,
+            probe_table: cli.probe_table,
+            probe_view: cli.probe_view,
+            pace: Duration::from_millis(cli.pace_ms),
         }
     }
 }

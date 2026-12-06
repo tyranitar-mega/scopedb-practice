@@ -16,6 +16,7 @@ use std::error::Error;
 
 use scopedb_practice::Config;
 use scopedb_practice::run_bulk_import;
+use scopedb_practice::run_permission_tests;
 
 #[tokio::main]
 async fn main() {
@@ -27,6 +28,22 @@ async fn main() {
 
 async fn try_main() -> Result<(), Box<dyn Error>> {
     let config = Config::from_env_and_args()?;
-    run_bulk_import(&config).await?;
+    match config.test_mode {
+        Some(mode) => {
+            let report = run_permission_tests(&config, mode).await?;
+            if report.failed_count() > 0 {
+                return Err(format!(
+                    "{} of {} API checks failed in {} mode",
+                    report.failed_count(),
+                    report.results.len(),
+                    mode
+                )
+                .into());
+            }
+        }
+        None => {
+            run_bulk_import(&config).await?;
+        }
+    }
     Ok(())
 }
