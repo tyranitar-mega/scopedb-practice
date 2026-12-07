@@ -151,8 +151,16 @@ impl<'a> BackendContext<'a> {
                         if matches!(submitted.snapshot(), Some(StatementStatus::Failed(_))) {
                             submitted.wait().await?;
                         }
+                        // ScopeDB v0.8 answers /cancel with `{statement_id, status}` only, which
+                        // scopedb-client 0.6.0 and earlier decode as a full statement status, so talk
+                        // to /cancel directly until the SDK ships v0.8 support.
+                        self.raw_request(
+                            "POST",
+                            &format!("v1/statements/{}/cancel", submitted.statement_id()),
+                            None,
+                        )
+                        .await?;
                         let mut handle = client.statement_handle(submitted.statement_id());
-                        handle.cancel().await?;
                         match handle.wait().await {
                             Ok(_) => println!("       Statement finished before cancellation."),
                             Err(err) if err.kind() == ErrorKind::StatementCancelled => (),
