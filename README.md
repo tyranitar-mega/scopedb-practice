@@ -100,6 +100,37 @@ cargo run -- --test-mode writeonly
 cargo run -- --test-mode all --pace-ms 200
 ```
 
+### 4. Direct HTTP Permission Checks (`test-permissions.sh`)
+
+Use this variant to test the server with `curl` rather than the Rust SDK. It sends
+uncompressed request bodies and passes the server's statement ID back unchanged
+when looking up or cancelling a statement. It requires Bash, `curl`, `jq`, and
+`uuidgen`, but no Rust build. Export the same `SCOPEDB_ENDPOINT` and
+`SCOPEDB_API_KEY` as above.
+
+```bash
+./test-permissions.sh --test-mode readonly --pace-ms 200
+./test-permissions.sh --test-mode writeonly --pace-ms 200
+./test-permissions.sh --test-mode all --pace-ms 200
+```
+
+- The target table must already exist with the event columns below. Use
+  `--database`, `--schema`, and `--table` to override `scopedb.public.events`.
+- `readonly` runs queries and catalog reads, plus catalog `PUT` and `DELETE`
+  **only with `dry_run=true`**, so it does not commit catalog changes.
+- `writeonly` and `all` append sample rows to the target. They also create and
+  delete uniquely named scratch objects. `all` also tests a combined read and
+  insert, and commits a conditional reapply of the scratch table's unchanged
+  catalog definition. **Use a test workspace.** If a request times out or the
+  run is interrupted, check the printed scratch names before
+  retrying; earlier writes may have taken effect. A cancel request can arrive
+  after a statement has already finished.
+- The modes select probes; they do not set expected permissions for your key.
+  The script reports denied requests and other failures, keeps running the
+  remaining probes, and exits nonzero if any failed. A restricted key can
+  therefore fail some probes as intended. Compare its results with an
+  unrestricted key in the same test workspace.
+
 ## What the Program Does
 
 1. **Verifies Connectivity**: Connects to `SCOPEDB_ENDPOINT` using `SCOPEDB_API_KEY` and executes `SELECT 1 AS ready`.
@@ -239,4 +270,10 @@ Run the end-to-end integration test suite (uses a local mock server, no external
 
 ```bash
 cargo test
+```
+
+The shell script's HTTP integration tests use Python 3.9+ and a local mock server:
+
+```bash
+python3 -B -m unittest discover -s tests -p 'test_curl_permission_modes.py'
 ```
