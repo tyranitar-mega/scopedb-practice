@@ -209,17 +209,16 @@ impl Curl {
         &self,
         mut stmt: Statement,
         allow_cancelled: bool,
-    ) -> Result<(), ProbeFailure> {
+    ) -> Result<Option<&'static str>, ProbeFailure> {
         tokio::time::timeout(Duration::from_secs(35), async {
             loop {
                 match stmt.status {
                     StatementStatus::Finished => {
-                        if allow_cancelled {
-                            println!("       Statement finished before cancellation.");
-                        }
-                        return Ok(());
+                        let note =
+                            allow_cancelled.then_some("Statement finished before cancellation.");
+                        return Ok(note);
                     }
-                    StatementStatus::Cancelled if allow_cancelled => return Ok(()),
+                    StatementStatus::Cancelled if allow_cancelled => return Ok(None),
                     StatementStatus::Cancelled => {
                         return Err(http_failure(stmt.http_status, "statement was cancelled"));
                     }

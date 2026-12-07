@@ -14,17 +14,19 @@
 
 use std::time::Duration;
 
+use scopedb_client::reqwest::Url;
 use scopedb_client::reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use scopedb_client::reqwest::{self, Method};
 use scopedb_client::{
     CatalogOptions, CatalogResource as SdkCatalog, Client, ErrorKind, StatementStatus,
 };
+use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
 use super::curl::Curl;
 use super::{
-    ProbeFailure, Transport, bearer_header, encode_segment, extract_error_fields, join_endpoint_url,
+    ProbeFailure, Transport, bearer_header, encode_segment, extract_error_fields, parse_base_url,
 };
 use crate::Config;
 
@@ -32,6 +34,7 @@ enum Backend {
     Sdk {
         client: Client,
         http: reqwest::Client,
+        base_url: Url,
         auth: reqwest::header::HeaderValue,
     },
     Curl(Curl),
@@ -55,16 +58,16 @@ pub(super) enum CatalogResource<'a> {
 }
 
 impl CatalogResource<'_> {
-    fn path(self, db: &str, schema: &str) -> String {
+    fn path(self, encoded_db: &str, encoded_schema: &str) -> String {
         let root = "v1/catalog";
         if matches!(self, Self::Root) {
             return root.into();
         }
-        let db = format!("{root}/databases/{}", encode_segment(db));
+        let db = format!("{root}/databases/{encoded_db}");
         if matches!(self, Self::Database) {
             return db;
         }
-        let schema = format!("{db}/schemas/{}", encode_segment(schema));
+        let schema = format!("{db}/schemas/{encoded_schema}");
         match self {
             Self::Table(name) => format!("{schema}/tables/{}", encode_segment(name)),
             Self::View(name) => format!("{schema}/views/{}", encode_segment(name)),
@@ -92,12 +95,15 @@ pub(super) struct CatalogSnapshot {
 pub(super) struct BackendContext<'a> {
     transport: Backend,
     config: &'a Config,
+    encoded_db: String,
+    encoded_schema: String,
 }
 
 impl<'a> BackendContext<'a> {
     pub(super) fn new(config: &'a Config, transport: Transport) -> Result<Self, ProbeFailure> {
         let transport = match transport {
             Transport::Sdk => {
+                let base_url = parse_base_url(&config.endpoint)?;
                 let http = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never())
@@ -110,19 +116,25 @@ impl<'a> BackendContext<'a> {
                 Backend::Sdk {
                     client,
                     http,
+                    base_url,
                     auth: bearer_header(&config.api_key)?,
                 }
             }
             Transport::Curl => Backend::Curl(Curl::new(&config.endpoint, &config.api_key)?),
         };
-        Ok(Self { transport, config })
+        Ok(Self {
+            transport,
+            config,
+            encoded_db: encode_segment(&config.database),
+            encoded_schema: encode_segment(&config.schema),
+        })
     }
 
     pub(super) async fn statement(
         &self,
         sql: &str,
         action: StatementAction,
-    ) -> Result<(), ProbeFailure> {
+    ) -> Result<Option<&'static str>, ProbeFailure> {
         match &self.transport {
             Backend::Sdk { client, .. } => {
                 let statement = client
@@ -151,24 +163,38 @@ impl<'a> BackendContext<'a> {
                         if matches!(submitted.snapshot(), Some(StatementStatus::Failed(_))) {
                             submitted.wait().await?;
                         }
-                        // ScopeDB v0.8 answers /cancel with `{statement_id, status}` only, which
-                        // scopedb-client 0.6.0 and earlier decode as a full statement status, so talk
-                        // to /cancel directly until the SDK ships v0.8 support.
-                        self.raw_request(
-                            "POST",
-                            &format!("v1/statements/{}/cancel", submitted.statement_id()),
-                            None,
-                        )
-                        .await?;
+                        // ScopeDB v0.8 answers /cancel with `{statement_id, status}` only, which scopedb-client 0.6.0
+                        // and earlier decode as a full statement status, so talk to /cancel directly until the SDK
+                        // ships v0.8 support.
+                        let body = self
+                            .raw_request_body(
+                                "POST",
+                                &format!("v1/statements/{}/cancel", submitted.statement_id()),
+                                None,
+                            )
+                            .await?;
+                        #[derive(Deserialize)]
+                        struct CancelStatus {
+                            status: String,
+                        }
+                        if let Ok(resp) = serde_json::from_str::<CancelStatus>(&body) {
+                            match resp.status.as_str() {
+                                "cancelled" => return Ok(None),
+                                "finished" => {
+                                    return Ok(Some("Statement finished before cancellation."));
+                                }
+                                _ => (),
+                            }
+                        }
                         let mut handle = client.statement_handle(submitted.statement_id());
                         match handle.wait().await {
-                            Ok(_) => println!("       Statement finished before cancellation."),
+                            Ok(_) => return Ok(Some("Statement finished before cancellation.")),
                             Err(err) if err.kind() == ErrorKind::StatementCancelled => (),
                             Err(err) => return Err(err.into()),
                         }
                     }
                 }
-                Ok(())
+                Ok(None)
             }
             Backend::Curl(client) => {
                 let caller_id = match action {
@@ -213,7 +239,7 @@ impl<'a> BackendContext<'a> {
             }
             Backend::Curl(client) => {
                 let target = CatalogResource::Table(&self.config.table)
-                    .path(&self.config.database, &self.config.schema);
+                    .path(&self.encoded_db, &self.encoded_schema);
                 let response = client
                     .request(
                         "POST",
@@ -245,37 +271,72 @@ impl<'a> BackendContext<'a> {
             Backend::Curl(client) => {
                 client.request(method, path, body, None).await?;
             }
-            Backend::Sdk { http, auth, .. } => {
-                let mut request = http
-                    .request(
-                        method.parse::<Method>().expect("known HTTP method"),
-                        join_endpoint_url(&self.config.endpoint, path)?,
-                    )
-                    .header(AUTHORIZATION, auth.clone());
-                if let Some((media_type, body)) = body {
-                    request = request.header(CONTENT_TYPE, media_type).body(body);
-                }
-                let response = request.send().await.map_err(|err| {
-                    ProbeFailure::local(format!("request to /{path} failed: {}", err.without_url()))
-                })?;
-                let status = response.status();
-                if !status.is_success() {
-                    let body = response.text().await.unwrap_or_default();
-                    let (error_code, message) = extract_error_fields(&body);
-                    return Err(ProbeFailure {
-                        summary: format!(
-                            "HTTP {}: {}",
-                            status.as_u16(),
-                            message.as_deref().unwrap_or(body.trim())
-                        ),
-                        http_status: Some(status.as_u16()),
-                        error_code,
-                        detail: body.trim().into(),
-                    });
-                }
+            Backend::Sdk { .. } => {
+                self.send_sdk_raw(method, path, body).await?;
             }
         }
         Ok(())
+    }
+
+    async fn raw_request_body(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, String)>,
+    ) -> Result<String, ProbeFailure> {
+        let response = self.send_sdk_raw(method, path, body).await?;
+        response
+            .text()
+            .await
+            .map_err(|err| ProbeFailure::local(format!("failed to read /{path} response: {err}")))
+    }
+
+    async fn send_sdk_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, String)>,
+    ) -> Result<reqwest::Response, ProbeFailure> {
+        let Backend::Sdk {
+            http,
+            base_url,
+            auth,
+            ..
+        } = &self.transport
+        else {
+            unreachable!("send_sdk_raw called on non-SDK backend")
+        };
+        let url = base_url.join(path).map_err(|err| ProbeFailure {
+            summary: format!("failed to join path '{path}': {err}"),
+            http_status: None,
+            error_code: None,
+            detail: String::new(),
+        })?;
+        let mut request = http
+            .request(method.parse::<Method>().expect("known HTTP method"), url)
+            .header(AUTHORIZATION, auth.clone());
+        if let Some((media_type, body)) = body {
+            request = request.header(CONTENT_TYPE, media_type).body(body);
+        }
+        let response = request.send().await.map_err(|err| {
+            ProbeFailure::local(format!("request to /{path} failed: {}", err.without_url()))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let (error_code, message) = extract_error_fields(&body);
+            return Err(ProbeFailure {
+                summary: format!(
+                    "HTTP {}: {}",
+                    status.as_u16(),
+                    message.as_deref().unwrap_or(body.trim())
+                ),
+                http_status: Some(status.as_u16()),
+                error_code,
+                detail: body.trim().into(),
+            });
+        }
+        Ok(response)
     }
 
     pub(super) async fn catalog_get(
@@ -297,7 +358,7 @@ impl<'a> BackendContext<'a> {
                 let response = client
                     .request(
                         "GET",
-                        &resource.path(&self.config.database, &self.config.schema),
+                        &resource.path(&self.encoded_db, &self.encoded_schema),
                         None,
                         None,
                     )
@@ -325,7 +386,7 @@ impl<'a> BackendContext<'a> {
                 Ok(Some(result.etag))
             }
             Backend::Curl(client) => {
-                let mut path = resource.path(&self.config.database, &self.config.schema);
+                let mut path = resource.path(&self.encoded_db, &self.encoded_schema);
                 if options.dry_run {
                     path.push_str("?dry_run=true");
                 }
@@ -355,7 +416,7 @@ impl<'a> BackendContext<'a> {
                     .await?;
             }
             Backend::Curl(client) => {
-                let mut path = resource.path(&self.config.database, &self.config.schema);
+                let mut path = resource.path(&self.encoded_db, &self.encoded_schema);
                 if options.dry_run && options.allow_destructive {
                     path.push_str("?dry_run=true&allow_destructive=true");
                 } else if options.dry_run {
@@ -392,5 +453,10 @@ impl From<scopedb_client::Error> for ProbeFailure {
 }
 
 fn ndjson(rows: &[JsonValue]) -> String {
-    rows.iter().map(|row| format!("{row}\n")).collect()
+    let mut out = Vec::with_capacity(rows.len() * 192);
+    for row in rows {
+        serde_json::to_writer(&mut out, row).expect("serializing JsonValue cannot fail");
+        out.push(b'\n');
+    }
+    String::from_utf8(out).expect("serde_json outputs valid UTF-8")
 }

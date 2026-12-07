@@ -17,7 +17,10 @@ mod curl;
 
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::io::{self, BufWriter, Write};
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use clap::ValueEnum;
@@ -25,10 +28,13 @@ use scopedb_client::CatalogOptions;
 use scopedb_client::reqwest::Url;
 use scopedb_client::reqwest::header::HeaderValue;
 use serde_json::{Value as JsonValue, json};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use self::backend::{BackendContext, CatalogResource, StatementAction};
+use self::backend::{BackendContext, CatalogResource, CatalogSnapshot, StatementAction};
 use crate::Config;
+
+const STATEMENT_CONCURRENCY: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Transport {
@@ -135,14 +141,40 @@ impl ProbeFailure {
     }
 }
 
-struct ProbeRecorder<'a> {
-    key: &'a str,
+enum ProbeEntry {
+    Result {
+        result: ProbeResult,
+        note: Option<&'static str>,
+    },
+    Skipped {
+        scope: ProbeScope,
+        name: &'static str,
+        reason: &'static str,
+    },
+}
+
+struct StatementSpec {
+    name: &'static str,
+    api: &'static str,
+    permission: &'static str,
+    sql: String,
+    action: StatementAction,
+}
+
+struct PacedRecorder<'a> {
     pace: Duration,
     results: Vec<ProbeResult>,
     skipped: usize,
+    key: &'a str,
 }
 
-impl ProbeRecorder<'_> {
+impl PacedRecorder<'_> {
+    async fn pace_before_next(&self) {
+        if !self.pace.is_zero() && !self.results.is_empty() {
+            tokio::time::sleep(self.pace).await;
+        }
+    }
+
     async fn run<T>(
         &mut self,
         scope: ProbeScope,
@@ -151,176 +183,1121 @@ impl ProbeRecorder<'_> {
         permission: &str,
         future: impl Future<Output = Result<T, ProbeFailure>>,
     ) -> Option<T> {
-        if !self.pace.is_zero() && !self.results.is_empty() {
-            tokio::time::sleep(self.pace).await;
+        self.pace_before_next().await;
+        let (entry, value) = run_probe(self.key, scope, name, api, permission, future).await;
+        self.record(entry);
+        value
+    }
+
+    async fn run_statement(
+        &mut self,
+        scope: ProbeScope,
+        name: &str,
+        api: &str,
+        permission: &str,
+        future: impl Future<Output = Result<Option<&'static str>, ProbeFailure>>,
+    ) -> bool {
+        self.pace_before_next().await;
+        let (entry, ok) = run_statement_probe(self.key, scope, name, api, permission, future).await;
+        self.record(entry);
+        ok
+    }
+
+    fn record(&mut self, entry: ProbeEntry) {
+        let mut out = io::stdout().lock();
+        let _ = write_entry(&mut out, &entry);
+        let _ = out.flush();
+        match entry {
+            ProbeEntry::Result { result, .. } => self.results.push(result),
+            ProbeEntry::Skipped { .. } => self.skipped += 1,
         }
-        let (value, failure) = match future.await {
-            Ok(value) => {
-                println!("[PASS] [{scope}] {name} ({api})");
-                (Some(value), None)
+    }
+
+    fn skip(&mut self, scope: ProbeScope, name: &'static str, reason: &'static str) {
+        self.record(ProbeEntry::Skipped {
+            scope,
+            name,
+            reason,
+        });
+    }
+}
+
+async fn join_vec<T>(mut futs: Vec<Pin<Box<dyn Future<Output = T> + '_>>>) -> Vec<T> {
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    let mut remaining = futs.len();
+    poll_fn(|cx| {
+        for (fut, slot) in futs.iter_mut().zip(results.iter_mut()) {
+            if slot.is_none()
+                && let Poll::Ready(val) = fut.as_mut().poll(cx)
+            {
+                *slot = Some(val);
+                remaining -= 1;
             }
-            Err(mut failure) => {
-                if !self.key.is_empty() {
-                    failure.summary = failure.summary.replace(self.key, "[redacted]");
-                    failure.detail = failure.detail.replace(self.key, "[redacted]");
-                    failure.error_code = failure
-                        .error_code
-                        .map(|s| s.replace(self.key, "[redacted]"));
-                }
-                println!(
-                    "[FAIL] [{scope}] {name} ({api}) | needs: {permission} | {}",
-                    failure.summary
-                );
-                if !failure.detail.is_empty() && failure.detail != failure.summary {
-                    println!("       detail: {}", failure.detail);
-                }
-                (None, Some(failure))
-            }
-        };
-        self.results.push(ProbeResult {
+        }
+        if remaining == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|slot| slot.expect("all futures completed"))
+        .collect()
+}
+
+fn redact_failure(key: &str, failure: &mut ProbeFailure) {
+    if !key.is_empty() {
+        failure.summary = failure.summary.replace(key, "[redacted]");
+        failure.detail = failure.detail.replace(key, "[redacted]");
+        failure.error_code = failure
+            .error_code
+            .take()
+            .map(|s| s.replace(key, "[redacted]"));
+    }
+}
+
+async fn run_probe<T>(
+    key: &str,
+    scope: ProbeScope,
+    name: &str,
+    api: &str,
+    permission: &str,
+    future: impl Future<Output = Result<T, ProbeFailure>>,
+) -> (ProbeEntry, Option<T>) {
+    let (value, failure) = match future.await {
+        Ok(value) => (Some(value), None),
+        Err(mut failure) => {
+            redact_failure(key, &mut failure);
+            (None, Some(failure))
+        }
+    };
+    let entry = ProbeEntry::Result {
+        result: ProbeResult {
             scope,
             name: name.to_owned(),
             api: api.to_owned(),
             required_permission: permission.to_owned(),
             failure,
-        });
-        value
-    }
+        },
+        note: None,
+    };
+    (entry, value)
+}
 
-    fn skip(&mut self, scope: ProbeScope, name: &str, reason: &str) {
-        println!("[SKIP] [{scope}] {name} | {reason}");
-        self.skipped += 1;
-    }
+async fn run_statement_probe(
+    key: &str,
+    scope: ProbeScope,
+    name: &str,
+    api: &str,
+    permission: &str,
+    future: impl Future<Output = Result<Option<&'static str>, ProbeFailure>>,
+) -> (ProbeEntry, bool) {
+    let (note, failure, ok) = match future.await {
+        Ok(note) => (note, None, true),
+        Err(mut failure) => {
+            redact_failure(key, &mut failure);
+            (None, Some(failure), false)
+        }
+    };
+    let entry = ProbeEntry::Result {
+        result: ProbeResult {
+            scope,
+            name: name.to_owned(),
+            api: api.to_owned(),
+            required_permission: permission.to_owned(),
+            failure,
+        },
+        note,
+    };
+    (entry, ok)
 }
 
 struct ProbeContext<'a> {
     config: &'a Config,
     backend: BackendContext<'a>,
     run_id: Uuid,
+    run_id_str: String,
+    timestamp: String,
+    target: String,
+    encoded_db: String,
+    encoded_schema: String,
+    encoded_table: String,
     scratch_table: String,
     scratch_view: String,
 }
 
 impl ProbeContext<'_> {
     fn identifier(&self, name: &str) -> String {
-        [&*self.config.database, &*self.config.schema, name]
-            .map(|part| format!("`{}`", part.replace('\\', "\\\\").replace('`', "\\`")))
-            .join(".")
+        quote_identifier(&self.config.database, &self.config.schema, name)
     }
 
-    async fn run_readonly(&self, rec: &mut ProbeRecorder<'_>, mode: TestMode) -> bool {
-        use ProbeScope::Readonly as Read;
+    fn readonly_statement_specs(&self) -> Vec<StatementSpec> {
         use StatementAction::Finish;
-        let target = self.identifier(&self.config.table);
-        for (name, sql, permission) in [
-            (
-                "table-free query (SELECT 1)",
-                "SELECT 1 AS ready".into(),
-                "Statements: read + any Tables: read",
-            ),
-            (
-                "query target table (SELECT)",
-                format!("FROM {target} SELECT time, service, name, message, var LIMIT 5"),
-                "Statements: read + Tables(target): read",
-            ),
-            (
-                "aggregate target table",
-                format!(
-                    "FROM {target} GROUP BY service, name AGGREGATE count() AS events ORDER BY events DESC LIMIT 5"
+        let t = &self.target;
+        vec![
+            StatementSpec {
+                name: "table-free query (SELECT 1)",
+                api: "POST /v1/statements",
+                permission: "Statements: read + any Tables: read",
+                sql: "SELECT 1 AS ready".into(),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "query target table (SELECT)",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(target): read",
+                sql: format!("FROM {t} SELECT time, service, name, message, var LIMIT 5"),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "aggregate target table",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(target): read",
+                sql: format!(
+                    "FROM {t} GROUP BY service, name AGGREGATE count() AS events ORDER BY events DESC LIMIT 5"
                 ),
-                "Statements: read + Tables(target): read",
-            ),
-            (
-                "join target table with VALUES",
-                format!(
-                    "FROM {target} AS e JOIN (VALUES ('checkout', 'payments') SELECT $0 AS name, $1 AS team) AS s ON e.service = s.name GROUP BY s.team, e.name AGGREGATE count() AS events LIMIT 5"
+                action: Finish,
+            },
+            StatementSpec {
+                name: "join target table with VALUES",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(target): read",
+                sql: format!(
+                    "FROM {t} AS e JOIN (VALUES ('checkout', 'payments') SELECT $0 AS name, $1 AS team) AS s ON e.service = s.name GROUP BY s.team, e.name AGGREGATE count() AS events LIMIT 5"
                 ),
-                "Statements: read + Tables(target): read",
+                action: Finish,
+            },
+            StatementSpec {
+                name: "explain query",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(target): read",
+                sql: format!("EXPLAIN FROM {t} SELECT time, service LIMIT 1"),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "statement submit and lookup",
+                api: "POST /v1/statements → GET /v1/statements/{id}",
+                permission: "Statements: read + Tables(target): read + same owning key",
+                sql: format!("FROM {t} SELECT time, service LIMIT 1"),
+                action: StatementAction::Lookup,
+            },
+            StatementSpec {
+                name: "statement with caller statement_id",
+                api: "POST /v1/statements",
+                permission: "Unrestricted key only (restricted keys get 400)",
+                sql: "SELECT 1 AS ready".into(),
+                action: StatementAction::CallerId(self.run_id),
+            },
+            StatementSpec {
+                name: "SHOW DATABASES",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(scopedb.system.databases): read",
+                sql: "SHOW DATABASES".into(),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "SHOW SCHEMAS",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(scopedb.system.schemas): read",
+                sql: "SHOW SCHEMAS".into(),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "SHOW TABLES",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(scopedb.system.tables,views): read",
+                sql: "SHOW TABLES".into(),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "SHOW VIEWS",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(scopedb.system.views): read",
+                sql: "SHOW VIEWS".into(),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "SHOW JOBS",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(scopedb.system.jobs): read",
+                sql: "SHOW JOBS".into(),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "SHOW CREATE TABLE target",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(target): read",
+                sql: format!("SHOW CREATE TABLE {t}"),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "DESCRIBE TABLE target",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(target, scopedb.system.columns): read",
+                sql: format!("DESCRIBE TABLE {t}"),
+                action: Finish,
+            },
+            StatementSpec {
+                name: "query system.tables",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(scopedb.system.tables): read",
+                sql: "FROM scopedb.system.tables SELECT database_name, schema_name, table_name LIMIT 5"
+                    .into(),
+                action: Finish,
+            },
+        ]
+    }
+
+    fn event(&self, tag: &str) -> JsonValue {
+        json!({
+            "time": self.timestamp,
+            "service": "checkout",
+            "name": "permission_probe",
+            "message": format!("API key permission probe ({tag})"),
+            "var": {"probe": true, "run_id": self.run_id_str, "tag": tag},
+        })
+    }
+
+    fn insert_sql(&self, tag: &str) -> String {
+        format!(
+            "SELECT NOW() AS time, 'checkout' AS service, 'permission_probe' AS name, '{tag} permission probe' AS message, PARSE_JSON('{{\"probe\":true,\"run_id\":\"{}\",\"tag\":\"{tag}\"}}')::object AS var INSERT INTO {}",
+            self.run_id_str, self.target
+        )
+    }
+
+    fn fallback_table_definition(&self) -> JsonValue {
+        json!({"name": self.config.table, "columns": [
+            {"name": "time", "data_type": "timestamp"},
+            {"name": "service", "data_type": "string"},
+            {"name": "name", "data_type": "string"},
+            {"name": "message", "data_type": "string"},
+            {"name": "var", "data_type": "object"},
+        ]})
+    }
+
+    fn scratch_table_definition(&self) -> JsonValue {
+        json!({"name": self.scratch_table, "columns": [{"name": "id", "data_type": "int"}, {"name": "note", "data_type": "string"}]})
+    }
+
+    fn scratch_view_definition(&self) -> JsonValue {
+        json!({"name": self.scratch_view, "statement": format!("FROM {} SELECT id, note", self.identifier(&self.scratch_table))})
+    }
+
+    fn legacy_append_path(&self) -> String {
+        format!(
+            "v1/databases/{}/schemas/{}/tables/{}/rows",
+            self.encoded_db, self.encoded_schema, self.encoded_table
+        )
+    }
+
+    fn transform_ingest_body(&self) -> String {
+        json!({
+            "data": {"format": "json", "rows": self.event("transform").to_string()},
+            "statement": format!("SELECT NOW() AS time, $0['service']::string AS service, $0['name']::string AS name, $0['message']::string AS message, $0['var']::object AS var INSERT INTO {}", self.target),
+        })
+        .to_string()
+    }
+
+    fn resolve_schema_view(
+        &self,
+        schema: Option<&CatalogSnapshot>,
+        mode: TestMode,
+    ) -> (Option<String>, bool) {
+        let view = schema.and_then(|snapshot| {
+            snapshot.definition["views"]
+                .as_array()?
+                .iter()
+                .find_map(|view| {
+                    view["name"]
+                        .as_str()
+                        .filter(|name| {
+                            !matches!(*name, "" | "." | "..") && !name.chars().any(char::is_control)
+                        })
+                        .map(str::to_owned)
+                })
+        });
+        let read_scratch_view = schema.is_some() && view.is_none() && mode == TestMode::All;
+        let view = view.or_else(|| schema.is_none().then(|| self.config.probe_view.clone()));
+        (view, read_scratch_view)
+    }
+
+    async fn probe_stmt(
+        &self,
+        scope: ProbeScope,
+        spec: &StatementSpec,
+        sem: &Semaphore,
+    ) -> (ProbeEntry, bool) {
+        let _permit = sem.acquire().await.expect("semaphore open");
+        run_statement_probe(
+            &self.config.api_key,
+            scope,
+            spec.name,
+            spec.api,
+            spec.permission,
+            self.backend.statement(&spec.sql, spec.action),
+        )
+        .await
+    }
+
+    async fn probe_simple<T>(
+        &self,
+        scope: ProbeScope,
+        name: &str,
+        api: &str,
+        permission: &str,
+        future: impl Future<Output = Result<T, ProbeFailure>>,
+    ) -> (ProbeEntry, Option<T>) {
+        run_probe(&self.config.api_key, scope, name, api, permission, future).await
+    }
+
+    async fn probe_schema_get(&self) -> (ProbeEntry, Option<CatalogSnapshot>) {
+        self.probe_simple(
+            ProbeScope::Readonly,
+            "catalog schema get",
+            "GET /v1/catalog/databases/{db}/schemas/{schema}",
+            "Catalog: read",
+            self.backend.catalog_get(CatalogResource::Schema),
+        )
+        .await
+    }
+
+    async fn probe_view_get(&self, scope: ProbeScope, view: &str) -> ProbeEntry {
+        self.probe_simple(
+            scope,
+            "catalog view get",
+            "GET /v1/catalog/.../views/{view}",
+            "Catalog: read",
+            self.backend.catalog_get(CatalogResource::View(view)),
+        )
+        .await
+        .0
+    }
+
+    async fn probe_target_table_and_dry_run(&self) -> [ProbeEntry; 2] {
+        let (get_entry, snapshot) = self.probe_target_table_get().await;
+        let apply_entry = self.probe_target_table_apply_dry_run(snapshot).await;
+        [get_entry, apply_entry]
+    }
+
+    async fn probe_catalog_root(&self) -> ProbeEntry {
+        self.probe_simple(
+            ProbeScope::Readonly,
+            "catalog root get",
+            "GET /v1/catalog",
+            "Catalog: read",
+            self.backend.catalog_get(CatalogResource::Root),
+        )
+        .await
+        .0
+    }
+
+    async fn probe_catalog_database(&self) -> ProbeEntry {
+        self.probe_simple(
+            ProbeScope::Readonly,
+            "catalog database get",
+            "GET /v1/catalog/databases/{db}",
+            "Catalog: read",
+            self.backend.catalog_get(CatalogResource::Database),
+        )
+        .await
+        .0
+    }
+
+    async fn probe_target_delete_dry_run(&self) -> ProbeEntry {
+        let table = CatalogResource::Table(&self.config.table);
+        self.probe_simple(
+            ProbeScope::Readonly,
+            "catalog target table delete dry-run preview",
+            "DELETE /v1/catalog/.../tables/{table}?dry_run=true",
+            "Catalog: write",
+            self.backend.catalog_delete(
+                table,
+                CatalogOptions {
+                    dry_run: true,
+                    allow_destructive: true,
+                    ..Default::default()
+                },
             ),
-            (
-                "explain query",
-                format!("EXPLAIN FROM {target} SELECT time, service LIMIT 1"),
-                "Statements: read + Tables(target): read",
-            ),
-        ] {
-            rec.run(
-                Read,
-                name,
-                "POST /v1/statements",
-                permission,
-                self.backend.statement(&sql, Finish),
+        )
+        .await
+        .0
+    }
+
+    async fn probe_legacy_lists(&self) -> [ProbeEntry; 3] {
+        let db = &self.encoded_db;
+        let schema = &self.encoded_schema;
+        let p1 = "v1/databases";
+        let p2 = format!("v1/databases/{db}/schemas");
+        let p3 = format!("v1/databases/{db}/schemas/{schema}/tables");
+        let e1 = self
+            .probe_simple(
+                ProbeScope::Readonly,
+                "legacy list databases",
+                "GET /v1/databases",
+                "Catalog: read",
+                self.backend.raw_request("GET", p1, None),
+            )
+            .await
+            .0;
+        let e2 = self
+            .probe_simple(
+                ProbeScope::Readonly,
+                "legacy list schemas",
+                &format!("GET /{p2}"),
+                "Catalog: read",
+                self.backend.raw_request("GET", &p2, None),
+            )
+            .await
+            .0;
+        let e3 = self
+            .probe_simple(
+                ProbeScope::Readonly,
+                "legacy list tables",
+                &format!("GET /{p3}"),
+                "Catalog: read",
+                self.backend.raw_request("GET", &p3, None),
+            )
+            .await
+            .0;
+        [e1, e2, e3]
+    }
+
+    async fn probe_scratch_create(&self) -> (ProbeEntry, bool) {
+        let table = CatalogResource::Table(&self.scratch_table);
+        let definition = self.scratch_table_definition();
+        let (entry, created) = self
+            .probe_simple(
+                ProbeScope::Writeonly,
+                "catalog create probe table",
+                "PUT /v1/catalog/.../tables/{table}",
+                "Catalog: write",
+                self.backend
+                    .catalog_apply(table, &definition, CatalogOptions::default()),
             )
             .await;
+        (entry, created.is_some())
+    }
+
+    async fn probe_scratch_after_create(
+        &self,
+        mode: TestMode,
+        created: bool,
+        read_scratch_view: bool,
+    ) -> Vec<ProbeEntry> {
+        use ProbeScope::{ReadWrite, Writeonly as Write};
+        let mut entries = Vec::with_capacity(6);
+        if !created {
+            entries.push(ProbeEntry::Skipped {
+                scope: Write,
+                name: "dependent catalog checks",
+                reason: "probe table create did not succeed",
+            });
+            if read_scratch_view {
+                entries.push(ProbeEntry::Skipped {
+                    scope: ReadWrite,
+                    name: "catalog view get",
+                    reason: "probe table create did not succeed",
+                });
+            }
+            return entries;
         }
-        rec.run(
-            Read,
-            "statement submit and lookup",
-            "POST /v1/statements → GET /v1/statements/{id}",
-            "Statements: read + Tables(target): read + same owning key",
-            self.backend.statement(
-                &format!("FROM {target} SELECT time, service LIMIT 1"),
-                StatementAction::Lookup,
+        if mode == TestMode::All {
+            let table = CatalogResource::Table(&self.scratch_table);
+            let (entry, _) = self
+                .probe_simple(
+                    ReadWrite,
+                    "catalog read-then-apply ETag roundtrip",
+                    "GET → PUT (dry run) → PUT /v1/catalog/.../tables/{table}",
+                    "Catalog: read + Catalog: write",
+                    self.run_etag_roundtrip(table),
+                )
+                .await;
+            entries.push(entry);
+        }
+        entries.extend(self.probe_scratch_views_and_delete(read_scratch_view).await);
+        entries
+    }
+
+    async fn run_etag_roundtrip(
+        &self,
+        table: CatalogResource<'_>,
+    ) -> Result<Option<String>, ProbeFailure> {
+        let snapshot = self.backend.catalog_get(table).await?;
+        let etag = snapshot
+            .etag
+            .ok_or_else(|| ProbeFailure::local("catalog read did not provide an ETag"))?;
+        let preview_etag = self
+            .backend
+            .catalog_apply(
+                table,
+                &snapshot.definition,
+                CatalogOptions {
+                    dry_run: true,
+                    if_match: Some(etag),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .ok_or_else(|| ProbeFailure::local("catalog preview did not provide an ETag"))?;
+        self.backend
+            .catalog_apply(
+                table,
+                &snapshot.definition,
+                CatalogOptions {
+                    if_match: Some(preview_etag),
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    async fn run_readonly_statements(&self, sem: &Semaphore) -> Vec<ProbeEntry> {
+        let specs = self.readonly_statement_specs();
+        let futs: Vec<Pin<Box<dyn Future<Output = ProbeEntry> + '_>>> = specs
+            .into_iter()
+            .map(|spec| {
+                Box::pin(async move { self.probe_stmt(ProbeScope::Readonly, &spec, sem).await.0 })
+                    as Pin<Box<dyn Future<Output = ProbeEntry> + '_>>
+            })
+            .collect();
+        join_vec(futs).await
+    }
+
+    async fn run_writeonly_non_catalog(
+        &self,
+        sem: &Semaphore,
+        mode: TestMode,
+        include_ddl: bool,
+    ) -> (Vec<ProbeEntry>, Option<ProbeEntry>) {
+        use ProbeScope::{ReadWrite, Writeonly as Write};
+        use StatementAction::Finish;
+        let legacy = self.legacy_append_path();
+        let legacy_api = format!("POST /{legacy}");
+        let legacy_body = format!("{}\n", self.event("legacy"));
+        let ingest_body = self.transform_ingest_body();
+        let insert_sql = self.insert_sql("insert");
+        let cancel_sql = self.insert_sql("cancel");
+        let read_insert_sql = format!(
+            "FROM {} WHERE var['run_id']::string = '{}' SELECT time, service, name, message, var LIMIT 1 INSERT INTO {}",
+            self.target, self.run_id_str, self.target
+        );
+
+        let append_and_read_insert = Box::pin(async {
+            let append_entry = {
+                let _permit = sem.acquire().await.expect("semaphore open");
+                self.probe_simple(
+                    Write,
+                    "table append single row",
+                    "POST /v1/catalog/.../tables/{table}/ingest",
+                    "Tables(target): write",
+                    self.backend.append(&[self.event("append")], false),
+                )
+                .await
+                .0
+            };
+            let read_insert = if mode == TestMode::All {
+                let spec = StatementSpec {
+                    name: "ScopeQL read and insert a probe row",
+                    api: "POST /v1/statements",
+                    permission: "Statements: read + Tables(target): read+write",
+                    sql: read_insert_sql,
+                    action: Finish,
+                };
+                Some(self.probe_stmt(ReadWrite, &spec, sem).await.0)
+            } else {
+                None
+            };
+            (append_entry, read_insert)
+        });
+
+        let append_batch = Box::pin(async {
+            let _permit = sem.acquire().await.expect("semaphore open");
+            self.probe_simple(
+                Write,
+                "table append two rows",
+                "POST /v1/catalog/.../tables/{table}/ingest",
+                "Tables(target): write",
+                self.backend
+                    .append(&[self.event("batch-1"), self.event("batch-2")], true),
+            )
+            .await
+            .0
+        });
+
+        let legacy_append = Box::pin(async {
+            let _permit = sem.acquire().await.expect("semaphore open");
+            self.probe_simple(
+                Write,
+                "legacy append rows",
+                &legacy_api,
+                "Tables(target): write",
+                self.backend.raw_request(
+                    "POST",
+                    &legacy,
+                    Some(("application/x-ndjson", legacy_body)),
+                ),
+            )
+            .await
+            .0
+        });
+
+        let transform_ingest = Box::pin(async {
+            let _permit = sem.acquire().await.expect("semaphore open");
+            self.probe_simple(
+                Write,
+                "transform ingest",
+                "POST /v1/ingest",
+                "Unrestricted key only (proxy denies /v1/ingest for restricted keys)",
+                self.backend.raw_request(
+                    "POST",
+                    "v1/ingest",
+                    Some(("application/json", ingest_body)),
+                ),
+            )
+            .await
+            .0
+        });
+
+        let scopeql_insert = Box::pin(async {
+            let spec = StatementSpec {
+                name: "ScopeQL INSERT without table read",
+                api: "POST /v1/statements",
+                permission: "Statements: read + Tables(target): write",
+                sql: insert_sql,
+                action: Finish,
+            };
+            self.probe_stmt(Write, &spec, sem).await.0
+        });
+
+        let submit_cancel = Box::pin(async {
+            let spec = StatementSpec {
+                name: "submit and cancel write statement",
+                api: "POST /v1/statements → POST /v1/statements/{id}/cancel",
+                permission: "Statements: read+write + Tables(target): write + same owning key",
+                sql: cancel_sql,
+                action: StatementAction::Cancel,
+            };
+            self.probe_stmt(Write, &spec, sem).await.0
+        });
+
+        let ddl_chain = Box::pin(async {
+            if include_ddl {
+                Some(self.probe_ddl_chain(sem).await)
+            } else {
+                None
+            }
+        });
+
+        let (
+            (e_append, e_read_insert),
+            e_batch,
+            e_legacy,
+            e_ingest,
+            e_insert,
+            e_cancel,
+            ddl_entries,
+        ) = tokio::join!(
+            append_and_read_insert,
+            append_batch,
+            legacy_append,
+            transform_ingest,
+            scopeql_insert,
+            submit_cancel,
+            ddl_chain,
+        );
+
+        let mut entries = vec![e_append, e_batch, e_legacy, e_ingest, e_insert, e_cancel];
+        if let Some([e_ddl_create, e_ddl_drop]) = ddl_entries {
+            entries.push(e_ddl_create);
+            entries.push(e_ddl_drop);
+        }
+        (entries, e_read_insert)
+    }
+
+    async fn probe_ddl_chain(&self, sem: &Semaphore) -> [ProbeEntry; 2] {
+        use ProbeScope::Writeonly as Write;
+        use StatementAction::Finish;
+        let ddl = self.identifier(&format!("{}_ddl", self.scratch_table));
+        let ddl_permission = "Unrestricted key only (restricted keys reject DDL)";
+        let create_spec = StatementSpec {
+            name: "DDL CREATE TABLE probe table",
+            api: "POST /v1/statements",
+            permission: ddl_permission,
+            sql: format!("CREATE TABLE {ddl} (id int, note string)"),
+            action: Finish,
+        };
+        let (create_entry, ok) = self.probe_stmt(Write, &create_spec, sem).await;
+        let drop_entry = if ok {
+            let drop_spec = StatementSpec {
+                name: "DDL DROP TABLE probe table",
+                api: "POST /v1/statements",
+                permission: ddl_permission,
+                sql: format!("DROP TABLE {ddl}"),
+                action: Finish,
+            };
+            self.probe_stmt(Write, &drop_spec, sem).await.0
+        } else {
+            ProbeEntry::Skipped {
+                scope: Write,
+                name: "DDL DROP TABLE probe table",
+                reason: "create did not succeed",
+            }
+        };
+        [create_entry, drop_entry]
+    }
+
+    async fn probe_target_table_get(&self) -> (ProbeEntry, Option<CatalogSnapshot>) {
+        let table = CatalogResource::Table(&self.config.table);
+        self.probe_simple(
+            ProbeScope::Readonly,
+            "catalog table get",
+            "GET /v1/catalog/.../tables/{table}",
+            "Catalog: read",
+            self.backend.catalog_get(table),
+        )
+        .await
+    }
+
+    async fn probe_target_table_apply_dry_run(
+        &self,
+        snapshot: Option<CatalogSnapshot>,
+    ) -> ProbeEntry {
+        let table = CatalogResource::Table(&self.config.table);
+        let (definition, if_match) = match snapshot {
+            Some(snapshot) => (snapshot.definition, snapshot.etag),
+            None => (self.fallback_table_definition(), None),
+        };
+        self.probe_simple(
+            ProbeScope::Readonly,
+            "catalog table apply dry-run preview",
+            "PUT /v1/catalog/.../tables/{table}?dry_run=true",
+            "Catalog: write",
+            self.backend.catalog_apply(
+                table,
+                &definition,
+                CatalogOptions {
+                    dry_run: true,
+                    if_match,
+                    ..Default::default()
+                },
             ),
         )
-        .await;
-        rec.run(
-            Read,
-            "statement with caller statement_id",
-            "POST /v1/statements",
-            "Unrestricted key only (restricted keys get 400)",
-            self.backend
-                .statement("SELECT 1 AS ready", StatementAction::CallerId(self.run_id)),
-        )
-        .await;
-        for (name, sql, permission) in [
-            (
-                "SHOW DATABASES",
-                "SHOW DATABASES".into(),
-                "Statements: read + Tables(scopedb.system.databases): read",
-            ),
-            (
-                "SHOW SCHEMAS",
-                "SHOW SCHEMAS".into(),
-                "Statements: read + Tables(scopedb.system.schemas): read",
-            ),
-            (
-                "SHOW TABLES",
-                "SHOW TABLES".into(),
-                "Statements: read + Tables(scopedb.system.tables,views): read",
-            ),
-            (
-                "SHOW VIEWS",
-                "SHOW VIEWS".into(),
-                "Statements: read + Tables(scopedb.system.views): read",
-            ),
-            (
-                "SHOW JOBS",
-                "SHOW JOBS".into(),
-                "Statements: read + Tables(scopedb.system.jobs): read",
-            ),
-            (
-                "SHOW CREATE TABLE target",
-                format!("SHOW CREATE TABLE {target}"),
-                "Statements: read + Tables(target): read",
-            ),
-            (
-                "DESCRIBE TABLE target",
-                format!("DESCRIBE TABLE {target}"),
-                "Statements: read + Tables(target, scopedb.system.columns): read",
-            ),
-            (
-                "query system.tables",
-                "FROM scopedb.system.tables SELECT database_name, schema_name, table_name LIMIT 5"
-                    .into(),
-                "Statements: read + Tables(scopedb.system.tables): read",
-            ),
-        ] {
-            rec.run(
+        .await
+        .0
+    }
+
+    async fn probe_scratch_views_and_delete(&self, read_scratch_view: bool) -> Vec<ProbeEntry> {
+        use ProbeScope::{ReadWrite, Writeonly as Write};
+        let mut entries = Vec::with_capacity(4);
+        let table = CatalogResource::Table(&self.scratch_table);
+        let view = CatalogResource::View(&self.scratch_view);
+        let view_definition = self.scratch_view_definition();
+        let delete_options = CatalogOptions {
+            allow_destructive: true,
+            ..Default::default()
+        };
+        let (view_create_entry, view_created) = self
+            .probe_simple(
+                Write,
+                "catalog create probe view",
+                "PUT /v1/catalog/.../views/{view}",
+                "Catalog: write",
+                self.backend
+                    .catalog_apply(view, &view_definition, CatalogOptions::default()),
+            )
+            .await;
+        entries.push(view_create_entry);
+        if view_created.is_some() {
+            if read_scratch_view {
+                entries.push(self.probe_view_get(ReadWrite, &self.scratch_view).await);
+            }
+            entries.push(
+                self.probe_simple(
+                    Write,
+                    "catalog delete probe view",
+                    "DELETE /v1/catalog/.../views/{view}",
+                    "Catalog: write",
+                    self.backend.catalog_delete(view, delete_options.clone()),
+                )
+                .await
+                .0,
+            );
+        } else {
+            if read_scratch_view {
+                entries.push(ProbeEntry::Skipped {
+                    scope: ReadWrite,
+                    name: "catalog view get",
+                    reason: "probe view create did not succeed",
+                });
+            }
+            entries.push(ProbeEntry::Skipped {
+                scope: Write,
+                name: "catalog delete probe view",
+                reason: "probe view create did not succeed",
+            });
+        }
+        entries.push(
+            self.probe_simple(
+                Write,
+                "catalog delete probe table",
+                "DELETE /v1/catalog/.../tables/{table}",
+                "Catalog: write",
+                self.backend.catalog_delete(table, delete_options),
+            )
+            .await
+            .0,
+        );
+        entries
+    }
+
+    async fn run_concurrent(&self, mode: TestMode) -> Vec<ProbeEntry> {
+        let sem = Semaphore::new(STATEMENT_CONCURRENCY);
+        match mode {
+            TestMode::Readonly => {
+                // Warm up a single HTTP/2 connection and resolve schema views before fanning out.
+                let (schema_entry, schema) = self.probe_schema_get().await;
+                let (view, _) = self.resolve_schema_view(schema.as_ref(), mode);
+                // Keep catalog concurrency <= 2 across two balanced tracks to respect server catalog capacity.
+                let track1 = Box::pin(async {
+                    let root = self.probe_catalog_root().await;
+                    let db = self.probe_catalog_database().await;
+                    let view_entry = match view.as_deref() {
+                        Some(v) => self.probe_view_get(ProbeScope::Readonly, v).await,
+                        None => ProbeEntry::Skipped {
+                            scope: ProbeScope::Readonly,
+                            name: "catalog view get",
+                            reason: "no usable view in schema",
+                        },
+                    };
+                    let [table_get, table_dry_run] = self.probe_target_table_and_dry_run().await;
+                    (root, db, view_entry, table_get, table_dry_run)
+                });
+                let track2 = Box::pin(async {
+                    let target_del = self.probe_target_delete_dry_run().await;
+                    let legacy = self.probe_legacy_lists().await;
+                    (target_del, legacy)
+                });
+                let (stmts, (root, db, view_entry, table_get, table_dry_run), (target_del, legacy)) =
+                    tokio::join!(Box::pin(self.run_readonly_statements(&sem)), track1, track2);
+                let mut all = Vec::with_capacity(26);
+                all.extend(stmts);
+                all.extend([
+                    root,
+                    db,
+                    schema_entry,
+                    view_entry,
+                    table_get,
+                    table_dry_run,
+                    target_del,
+                ]);
+                all.extend(legacy);
+                all
+            }
+            TestMode::Writeonly => {
+                let (scratch_create_entry, created) = self.probe_scratch_create().await;
+                let ((write_non_cat, _), scratch_rest) = tokio::join!(
+                    Box::pin(self.run_writeonly_non_catalog(&sem, mode, true)),
+                    Box::pin(self.probe_scratch_after_create(mode, created, false)),
+                );
+                let mut all = Vec::with_capacity(14);
+                all.extend(write_non_cat);
+                all.push(scratch_create_entry);
+                all.extend(scratch_rest);
+                all
+            }
+            TestMode::All => {
+                // Warm up a single HTTP/2 connection with the target table GET so its dry-run If-Match finishes first.
+                let (table_get, table_snapshot) = self.probe_target_table_get().await;
+
+                // Catalog ETags are workspace-wide, so gate catalog mutations (scratch create, view ops, DDL) across
+                // three phases while keeping <= 2 catalog requests in flight and running non-DDL statements/ingests
+                // throughout.
+                let catalog_and_ddl = Box::pin(async {
+                    // Phase A: dry-run If-Match preview + schema get (no catalog mutations in flight).
+                    let (table_dry_run, (schema_entry, schema)) = tokio::join!(
+                        Box::pin(self.probe_target_table_apply_dry_run(table_snapshot)),
+                        Box::pin(self.probe_schema_get()),
+                    );
+                    let (existing_view, read_scratch_view) =
+                        self.resolve_schema_view(schema.as_ref(), mode);
+
+                    // Phase B: scratch table create + ETag roundtrip alongside read-only catalog probes (no DDL yet).
+                    let phase_b_track1 = Box::pin(async {
+                        let (scratch_create_entry, created) = self.probe_scratch_create().await;
+                        let etag_entry = if created {
+                            let table = CatalogResource::Table(&self.scratch_table);
+                            Some(
+                                self.probe_simple(
+                                    ProbeScope::ReadWrite,
+                                    "catalog read-then-apply ETag roundtrip",
+                                    "GET → PUT (dry run) → PUT /v1/catalog/.../tables/{table}",
+                                    "Catalog: read + Catalog: write",
+                                    self.run_etag_roundtrip(table),
+                                )
+                                .await
+                                .0,
+                            )
+                        } else {
+                            None
+                        };
+                        (scratch_create_entry, created, etag_entry)
+                    });
+                    let phase_b_track2 = Box::pin(async {
+                        let root = self.probe_catalog_root().await;
+                        let db = self.probe_catalog_database().await;
+                        let target_del = self.probe_target_delete_dry_run().await;
+                        let legacy_db = self
+                            .probe_simple(
+                                ProbeScope::Readonly,
+                                "legacy list databases",
+                                "GET /v1/databases",
+                                "Catalog: read",
+                                self.backend.raw_request("GET", "v1/databases", None),
+                            )
+                            .await
+                            .0;
+                        (root, db, target_del, legacy_db)
+                    });
+                    let (
+                        (scratch_create_entry, created, etag_entry),
+                        (root, db, target_del, legacy_db),
+                    ) = tokio::join!(phase_b_track1, phase_b_track2);
+
+                    // Phase C: no If-Match probes remain; run scratch view/delete, remaining legacy reads, and DDL.
+                    let phase_c_track1 = Box::pin(async {
+                        if !created {
+                            let mut skipped = vec![ProbeEntry::Skipped {
+                                scope: ProbeScope::Writeonly,
+                                name: "dependent catalog checks",
+                                reason: "probe table create did not succeed",
+                            }];
+                            if read_scratch_view {
+                                skipped.push(ProbeEntry::Skipped {
+                                    scope: ProbeScope::ReadWrite,
+                                    name: "catalog view get",
+                                    reason: "probe table create did not succeed",
+                                });
+                            }
+                            skipped
+                        } else {
+                            let mut rest = Vec::with_capacity(5);
+                            if let Some(etag_entry) = etag_entry {
+                                rest.push(etag_entry);
+                            }
+                            rest.extend(
+                                self.probe_scratch_views_and_delete(read_scratch_view).await,
+                            );
+                            rest
+                        }
+                    });
+                    let phase_c_track2 = Box::pin(async {
+                        let p2 = format!("v1/databases/{}/schemas", self.encoded_db);
+                        let p3 = format!(
+                            "v1/databases/{}/schemas/{}/tables",
+                            self.encoded_db, self.encoded_schema
+                        );
+                        let legacy_schemas = self
+                            .probe_simple(
+                                ProbeScope::Readonly,
+                                "legacy list schemas",
+                                &format!("GET /{p2}"),
+                                "Catalog: read",
+                                self.backend.raw_request("GET", &p2, None),
+                            )
+                            .await
+                            .0;
+                        let legacy_tables = self
+                            .probe_simple(
+                                ProbeScope::Readonly,
+                                "legacy list tables",
+                                &format!("GET /{p3}"),
+                                "Catalog: read",
+                                self.backend.raw_request("GET", &p3, None),
+                            )
+                            .await
+                            .0;
+                        let existing_view_entry = match existing_view.as_deref() {
+                            Some(v) => Some(self.probe_view_get(ProbeScope::Readonly, v).await),
+                            None => None,
+                        };
+                        (legacy_schemas, legacy_tables, existing_view_entry)
+                    });
+                    let (
+                        scratch_rest,
+                        (legacy_schemas, legacy_tables, existing_view_entry),
+                        ddl_entries,
+                    ) = tokio::join!(
+                        phase_c_track1,
+                        phase_c_track2,
+                        Box::pin(self.probe_ddl_chain(&sem))
+                    );
+
+                    (
+                        root,
+                        db,
+                        schema_entry,
+                        existing_view_entry,
+                        table_dry_run,
+                        target_del,
+                        [legacy_db, legacy_schemas, legacy_tables],
+                        ddl_entries,
+                        scratch_create_entry,
+                        scratch_rest,
+                    )
+                });
+
+                let (
+                    read_stmts,
+                    (mut write_non_cat, read_insert),
+                    (
+                        root,
+                        db,
+                        schema_entry,
+                        existing_view_entry,
+                        table_dry_run,
+                        target_del,
+                        legacy,
+                        ddl_entries,
+                        scratch_create_entry,
+                        scratch_rest,
+                    ),
+                ) = tokio::join!(
+                    Box::pin(self.run_readonly_statements(&sem)),
+                    Box::pin(self.run_writeonly_non_catalog(&sem, mode, false)),
+                    catalog_and_ddl,
+                );
+                write_non_cat.extend(ddl_entries);
+
+                let mut all = Vec::with_capacity(40);
+                all.extend(read_stmts);
+                all.extend([root, db, schema_entry]);
+                if let Some(view_entry) = existing_view_entry {
+                    all.push(view_entry);
+                }
+                all.extend([table_get, table_dry_run, target_del]);
+                all.extend(legacy);
+                all.extend(write_non_cat);
+                all.push(scratch_create_entry);
+                all.extend(scratch_rest);
+                if let Some(read_insert) = read_insert {
+                    all.push(read_insert);
+                }
+                all
+            }
+        }
+    }
+
+    async fn run_paced_readonly(&self, rec: &mut PacedRecorder<'_>, mode: TestMode) -> bool {
+        use ProbeScope::Readonly as Read;
+        for spec in self.readonly_statement_specs() {
+            rec.run_statement(
                 Read,
-                name,
-                "POST /v1/statements",
-                permission,
-                self.backend.statement(&sql, Finish),
+                spec.name,
+                spec.api,
+                spec.permission,
+                self.backend.statement(&spec.sql, spec.action),
             )
             .await;
         }
@@ -350,25 +1327,14 @@ impl ProbeContext<'_> {
                 self.backend.catalog_get(CatalogResource::Schema),
             )
             .await;
-        let view = schema.as_ref().and_then(|snapshot| {
-            snapshot.definition["views"]
-                .as_array()?
-                .iter()
-                .find_map(|view| {
-                    view["name"].as_str().filter(|name| {
-                        !matches!(*name, "" | "." | "..") && !name.chars().any(char::is_control)
-                    })
-                })
-        });
-        let read_scratch_view = schema.is_some() && view.is_none() && mode == TestMode::All;
-        let view = view.or_else(|| schema.is_none().then_some(self.config.probe_view.as_str()));
+        let (view, read_scratch_view) = self.resolve_schema_view(schema.as_ref(), mode);
         if let Some(view) = view {
             rec.run(
                 Read,
                 "catalog view get",
                 "GET /v1/catalog/.../views/{view}",
                 "Catalog: read",
-                self.backend.catalog_get(CatalogResource::View(view)),
+                self.backend.catalog_get(CatalogResource::View(&view)),
             )
             .await;
         } else if mode == TestMode::Readonly {
@@ -387,16 +1353,7 @@ impl ProbeContext<'_> {
             .await;
         let (definition, if_match) = match snapshot {
             Some(snapshot) => (snapshot.definition, snapshot.etag),
-            None => (
-                json!({"name": self.config.table, "columns": [
-                    {"name": "time", "data_type": "timestamp"},
-                    {"name": "service", "data_type": "string"},
-                    {"name": "name", "data_type": "string"},
-                    {"name": "message", "data_type": "string"},
-                    {"name": "var", "data_type": "object"},
-                ]}),
-                None,
-            ),
+            None => (self.fallback_table_definition(), None),
         };
         rec.run(
             Read,
@@ -430,8 +1387,8 @@ impl ProbeContext<'_> {
         )
         .await;
 
-        let db = encode_segment(&self.config.database);
-        let schema = encode_segment(&self.config.schema);
+        let db = &self.encoded_db;
+        let schema = &self.encoded_schema;
         for (name, path) in [
             ("legacy list databases", "v1/databases".into()),
             ("legacy list schemas", format!("v1/databases/{db}/schemas")),
@@ -452,30 +1409,20 @@ impl ProbeContext<'_> {
         read_scratch_view
     }
 
-    async fn run_writeonly(
+    async fn run_paced_writeonly(
         &self,
-        rec: &mut ProbeRecorder<'_>,
+        rec: &mut PacedRecorder<'_>,
         mode: TestMode,
         read_scratch_view: bool,
     ) {
         use ProbeScope::{ReadWrite, Writeonly as Write};
         use StatementAction::Finish;
-        let target = self.identifier(&self.config.table);
-        let event = |tag: &str| {
-            json!({
-                "time": jiff::Timestamp::now().to_string(),
-                "service": "checkout",
-                "name": "permission_probe",
-                "message": format!("API key permission probe ({tag})"),
-                "var": {"probe": true, "run_id": self.run_id, "tag": tag},
-            })
-        };
         rec.run(
             Write,
             "table append single row",
             "POST /v1/catalog/.../tables/{table}/ingest",
             "Tables(target): write",
-            self.backend.append(&[event("append")], false),
+            self.backend.append(&[self.event("append")], false),
         )
         .await;
         rec.run(
@@ -484,15 +1431,10 @@ impl ProbeContext<'_> {
             "POST /v1/catalog/.../tables/{table}/ingest",
             "Tables(target): write",
             self.backend
-                .append(&[event("batch-1"), event("batch-2")], true),
+                .append(&[self.event("batch-1"), self.event("batch-2")], true),
         )
         .await;
-        let legacy = format!(
-            "v1/databases/{}/schemas/{}/tables/{}/rows",
-            encode_segment(&self.config.database),
-            encode_segment(&self.config.schema),
-            encode_segment(&self.config.table)
-        );
+        let legacy = self.legacy_append_path();
         rec.run(
             Write,
             "legacy append rows",
@@ -501,14 +1443,13 @@ impl ProbeContext<'_> {
             self.backend.raw_request(
                 "POST",
                 &legacy,
-                Some(("application/x-ndjson", format!("{}\n", event("legacy")))),
+                Some((
+                    "application/x-ndjson",
+                    format!("{}\n", self.event("legacy")),
+                )),
             ),
         )
         .await;
-        let ingest_payload = json!({
-            "data": {"format": "json", "rows": event("transform").to_string()},
-            "statement": format!("SELECT NOW() AS time, $0['service']::string AS service, $0['name']::string AS name, $0['message']::string AS message, $0['var']::object AS var INSERT INTO {target}"),
-        });
         rec.run(
             Write,
             "transform ingest",
@@ -517,40 +1458,33 @@ impl ProbeContext<'_> {
             self.backend.raw_request(
                 "POST",
                 "v1/ingest",
-                Some(("application/json", ingest_payload.to_string())),
+                Some(("application/json", self.transform_ingest_body())),
             ),
         )
         .await;
 
-        let insert = |tag: &str| {
-            let metadata = json!({"probe": true, "run_id": self.run_id, "tag": tag});
-            format!(
-                "SELECT NOW() AS time, 'checkout' AS service, 'permission_probe' AS name, '{tag} permission probe' AS message, PARSE_JSON('{metadata}')::object AS var INSERT INTO {target}"
-            )
-        };
-        let statement_write = "Statements: read + Tables(target): write";
-        rec.run(
+        rec.run_statement(
             Write,
             "ScopeQL INSERT without table read",
             "POST /v1/statements",
-            statement_write,
-            self.backend.statement(&insert("insert"), Finish),
+            "Statements: read + Tables(target): write",
+            self.backend.statement(&self.insert_sql("insert"), Finish),
         )
         .await;
-        rec.run(
+        rec.run_statement(
             Write,
             "submit and cancel write statement",
             "POST /v1/statements → POST /v1/statements/{id}/cancel",
             "Statements: read+write + Tables(target): write + same owning key",
             self.backend
-                .statement(&insert("cancel"), StatementAction::Cancel),
+                .statement(&self.insert_sql("cancel"), StatementAction::Cancel),
         )
         .await;
 
         let ddl = self.identifier(&format!("{}_ddl", self.scratch_table));
         let ddl_permission = "Unrestricted key only (restricted keys reject DDL)";
         if rec
-            .run(
+            .run_statement(
                 Write,
                 "DDL CREATE TABLE probe table",
                 "POST /v1/statements",
@@ -559,9 +1493,8 @@ impl ProbeContext<'_> {
                     .statement(&format!("CREATE TABLE {ddl} (id int, note string)"), Finish),
             )
             .await
-            .is_some()
         {
-            rec.run(
+            rec.run_statement(
                 Write,
                 "DDL DROP TABLE probe table",
                 "POST /v1/statements",
@@ -578,7 +1511,7 @@ impl ProbeContext<'_> {
         }
 
         let table = CatalogResource::Table(&self.scratch_table);
-        let definition = json!({"name": self.scratch_table, "columns": [{"name": "id", "data_type": "int"}, {"name": "note", "data_type": "string"}]});
+        let definition = self.scratch_table_definition();
         if rec
             .run(
                 Write,
@@ -611,42 +1544,12 @@ impl ProbeContext<'_> {
                 "catalog read-then-apply ETag roundtrip",
                 "GET → PUT (dry run) → PUT /v1/catalog/.../tables/{table}",
                 "Catalog: read + Catalog: write",
-                async {
-                    let snapshot = self.backend.catalog_get(table).await?;
-                    let etag = snapshot.etag.ok_or_else(|| {
-                        ProbeFailure::local("catalog read did not provide an ETag")
-                    })?;
-                    let preview_etag = self
-                        .backend
-                        .catalog_apply(
-                            table,
-                            &snapshot.definition,
-                            CatalogOptions {
-                                dry_run: true,
-                                if_match: Some(etag),
-                                ..Default::default()
-                            },
-                        )
-                        .await?
-                        .ok_or_else(|| {
-                            ProbeFailure::local("catalog preview did not provide an ETag")
-                        })?;
-                    self.backend
-                        .catalog_apply(
-                            table,
-                            &snapshot.definition,
-                            CatalogOptions {
-                                if_match: Some(preview_etag),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                },
+                self.run_etag_roundtrip(table),
             )
             .await;
         }
         let view = CatalogResource::View(&self.scratch_view);
-        let view_definition = json!({"name": self.scratch_view, "statement": format!("FROM {} SELECT id, note", self.identifier(&self.scratch_table))});
+        let view_definition = self.scratch_view_definition();
         let delete_options = CatalogOptions {
             allow_destructive: true,
             ..Default::default()
@@ -724,22 +1627,23 @@ pub async fn run_permission_tests(
     }
     let backend = BackendContext::new(config, transport).map_err(|err| err.summary)?;
     let run_id = Uuid::now_v7();
+    let run_id_simple = run_id.simple().to_string();
     let ctx = ProbeContext {
         config,
         backend,
         run_id,
-        scratch_table: format!("{}_{}", config.probe_table, run_id.simple()),
-        scratch_view: format!("{}_{}", config.probe_view, run_id.simple()),
-    };
-    let mut rec = ProbeRecorder {
-        key: &config.api_key,
-        pace: config.pace,
-        results: Vec::new(),
-        skipped: 0,
+        run_id_str: run_id.to_string(),
+        timestamp: jiff::Timestamp::now().to_string(),
+        target: quote_identifier(&config.database, &config.schema, &config.table),
+        encoded_db: encode_segment(&config.database),
+        encoded_schema: encode_segment(&config.schema),
+        encoded_table: encode_segment(&config.table),
+        scratch_table: format!("{}_{run_id_simple}", config.probe_table),
+        scratch_view: format!("{}_{run_id_simple}", config.probe_view),
     };
     println!(
         "Running API key permission tests: {mode} via {transport:?} (target: {})",
-        ctx.identifier(&config.table)
+        ctx.target
     );
     if mode != TestMode::Readonly {
         println!(
@@ -747,44 +1651,126 @@ pub async fn run_permission_tests(
             ctx.scratch_table, ctx.scratch_table, ctx.scratch_view
         );
     }
-    let read_scratch_view = mode != TestMode::Writeonly && ctx.run_readonly(&mut rec, mode).await;
-    if mode != TestMode::Readonly {
-        ctx.run_writeonly(&mut rec, mode, read_scratch_view).await;
-    }
-    if mode == TestMode::All {
-        let target = ctx.identifier(&config.table);
-        rec.run(ProbeScope::ReadWrite, "ScopeQL read and insert a probe row", "POST /v1/statements", "Statements: read + Tables(target): read+write",
-            ctx.backend.statement(&format!("FROM {target} WHERE var['run_id']::string = '{run_id}' SELECT time, service, name, message, var LIMIT 1 INSERT INTO {target}"), StatementAction::Finish),
-        ).await;
-    }
-    let report = TestModeReport {
-        mode,
-        results: rec.results,
-        skipped: rec.skipped,
+
+    let report = if config.pace.is_zero() {
+        let entries = ctx.run_concurrent(mode).await;
+        let mut results = Vec::with_capacity(entries.len());
+        let mut skipped = 0usize;
+        let mut out = BufWriter::new(io::stdout().lock());
+        for entry in entries {
+            let _ = write_entry(&mut out, &entry);
+            match entry {
+                ProbeEntry::Result { result, .. } => results.push(result),
+                ProbeEntry::Skipped { .. } => skipped += 1,
+            }
+        }
+        let report = TestModeReport {
+            mode,
+            results,
+            skipped,
+        };
+        let _ = write_summary(&mut out, &report);
+        let _ = out.flush();
+        report
+    } else {
+        let mut rec = PacedRecorder {
+            key: &config.api_key,
+            pace: config.pace,
+            results: Vec::new(),
+            skipped: 0,
+        };
+        let read_scratch_view =
+            mode != TestMode::Writeonly && ctx.run_paced_readonly(&mut rec, mode).await;
+        if mode != TestMode::Readonly {
+            ctx.run_paced_writeonly(&mut rec, mode, read_scratch_view)
+                .await;
+        }
+        if mode == TestMode::All {
+            rec.run_statement(
+                ProbeScope::ReadWrite,
+                "ScopeQL read and insert a probe row",
+                "POST /v1/statements",
+                "Statements: read + Tables(target): read+write",
+                ctx.backend.statement(
+                    &format!(
+                        "FROM {} WHERE var['run_id']::string = '{}' SELECT time, service, name, message, var LIMIT 1 INSERT INTO {}",
+                        ctx.target, ctx.run_id_str, ctx.target
+                    ),
+                    StatementAction::Finish,
+                ),
+            )
+            .await;
+        }
+        let report = TestModeReport {
+            mode,
+            results: rec.results,
+            skipped: rec.skipped,
+        };
+        let mut out = BufWriter::new(io::stdout().lock());
+        let _ = write_summary(&mut out, &report);
+        let _ = out.flush();
+        report
     };
-    print_summary(&report);
     Ok(report)
 }
 
-fn print_summary(report: &TestModeReport) {
-    println!();
-    println!(
+fn write_entry(out: &mut impl Write, entry: &ProbeEntry) -> io::Result<()> {
+    match entry {
+        ProbeEntry::Result { result, note } => {
+            if let Some(note) = note {
+                writeln!(out, "       {note}")?;
+            }
+            match &result.failure {
+                None => writeln!(
+                    out,
+                    "[PASS] [{}] {} ({})",
+                    result.scope, result.name, result.api
+                ),
+                Some(failure) => {
+                    writeln!(
+                        out,
+                        "[FAIL] [{}] {} ({}) | needs: {} | {}",
+                        result.scope,
+                        result.name,
+                        result.api,
+                        result.required_permission,
+                        failure.summary
+                    )?;
+                    if !failure.detail.is_empty() && failure.detail != failure.summary {
+                        writeln!(out, "       detail: {}", failure.detail)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        ProbeEntry::Skipped {
+            scope,
+            name,
+            reason,
+        } => writeln!(out, "[SKIP] [{scope}] {name} | {reason}"),
+    }
+}
+
+fn write_summary(out: &mut impl Write, report: &TestModeReport) -> io::Result<()> {
+    writeln!(out)?;
+    writeln!(
+        out,
         "=== Permission Test Summary (mode: {}, total: {}, passed: {}, failed: {}, skipped: {}) ===",
         report.mode,
         report.results.len() + report.skipped_count(),
         report.passed_count(),
         report.failed_count(),
         report.skipped_count()
-    );
+    )?;
 
     if report.failed_count() == 0 {
         if report.skipped_count() == 0 {
-            println!("All API checks passed.");
+            writeln!(out, "All API checks passed.")?;
         }
-        return;
+        return Ok(());
     }
 
-    println!("Failed APIs:");
+    writeln!(out, "Failed APIs:")?;
     for (idx, item) in report.failed().enumerate() {
         let failure = item.failure.as_ref().expect("failed item has failure");
         let status = failure
@@ -796,7 +1782,8 @@ fn print_summary(report: &TestModeReport) {
             .as_deref()
             .map(|c| format!(" code={c}"))
             .unwrap_or_default();
-        println!(
+        writeln!(
+            out,
             "  {}. [{}] {} | api: {} | {}{} | needs: {}",
             idx + 1,
             item.scope,
@@ -805,12 +1792,32 @@ fn print_summary(report: &TestModeReport) {
             status,
             code,
             item.required_permission,
-        );
-        println!("     error: {}", failure.summary);
+        )?;
+        writeln!(out, "     error: {}", failure.summary)?;
         if !failure.detail.is_empty() && failure.detail != failure.summary {
-            println!("     detail: {}", failure.detail);
+            writeln!(out, "     detail: {}", failure.detail)?;
         }
     }
+    Ok(())
+}
+
+fn quote_identifier(database: &str, schema: &str, name: &str) -> String {
+    let mut out = String::with_capacity(database.len() + schema.len() + name.len() + 8);
+    for (idx, part) in [database, schema, name].into_iter().enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        out.push('`');
+        for ch in part.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '`' => out.push_str("\\`"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('`');
+    }
+    out
 }
 
 fn extract_error_fields(body: &str) -> (Option<String>, Option<String>) {
@@ -839,7 +1846,7 @@ fn extract_error_fields(body: &str) -> (Option<String>, Option<String>) {
     (code, msg)
 }
 
-fn join_endpoint_url(endpoint: &str, relative_path: &str) -> Result<Url, ProbeFailure> {
+fn parse_base_url(endpoint: &str) -> Result<Url, ProbeFailure> {
     let mut base = Url::parse(endpoint).map_err(|err| ProbeFailure {
         summary: format!("invalid endpoint URL: {err}"),
         http_status: None,
@@ -851,12 +1858,7 @@ fn join_endpoint_url(endpoint: &str, relative_path: &str) -> Result<Url, ProbeFa
             .map_err(|_| ProbeFailure::local("endpoint URL must have a host"))?
             .push("");
     }
-    base.join(relative_path).map_err(|err| ProbeFailure {
-        summary: format!("failed to join path '{relative_path}': {err}"),
-        http_status: None,
-        error_code: None,
-        detail: String::new(),
-    })
+    Ok(base)
 }
 
 fn bearer_header(api_key: &str) -> Result<HeaderValue, ProbeFailure> {
@@ -872,9 +1874,20 @@ fn bearer_header(api_key: &str) -> Result<HeaderValue, ProbeFailure> {
 }
 
 fn encode_segment(raw: &str) -> String {
-    let mut url = Url::parse("https://example.invalid").expect("static URL parses");
-    url.path_segments_mut()
-        .expect("static URL is a base")
-        .push(raw);
-    url.path().trim_start_matches('/').to_string()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let is_unreserved = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+    if raw.bytes().all(is_unreserved) {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 6);
+    for b in raw.bytes() {
+        if is_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
