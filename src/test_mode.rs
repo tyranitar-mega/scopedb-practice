@@ -12,32 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::error::Error as StdError;
+mod backend;
+mod curl;
+
+use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
 use clap::ValueEnum;
-use scopedb_client::CatalogColumn;
-use scopedb_client::CatalogDistinct;
 use scopedb_client::CatalogOptions;
-use scopedb_client::CatalogTable;
-use scopedb_client::CatalogView;
-use scopedb_client::Client;
-use scopedb_client::DataType;
-use scopedb_client::Error as SdkError;
-use scopedb_client::Table;
-use scopedb_client::reqwest;
 use scopedb_client::reqwest::Url;
-use scopedb_client::reqwest::header::AUTHORIZATION;
-use scopedb_client::reqwest::header::CONTENT_TYPE;
 use scopedb_client::reqwest::header::HeaderValue;
-use serde::Serialize;
-use serde_json::Value as JsonValue;
-use serde_json::json;
+use serde_json::{Value as JsonValue, json};
 use uuid::Uuid;
 
+use self::backend::{BackendContext, CatalogResource, StatementAction};
 use crate::Config;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Transport {
+    Sdk,
+    Curl,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TestMode {
@@ -106,6 +103,7 @@ impl ProbeResult {
 pub struct TestModeReport {
     pub mode: TestMode,
     pub results: Vec<ProbeResult>,
+    skipped: usize,
 }
 
 impl TestModeReport {
@@ -117,800 +115,652 @@ impl TestModeReport {
         self.results.len() - self.passed_count()
     }
 
+    pub fn skipped_count(&self) -> usize {
+        self.skipped
+    }
+
     pub fn failed(&self) -> impl Iterator<Item = &ProbeResult> {
         self.results.iter().filter(|r| !r.passed())
     }
 }
 
-#[derive(Debug, Serialize)]
-struct IngestRequest {
-    data: IngestData,
-    statement: String,
+impl ProbeFailure {
+    pub(super) fn local(summary: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            http_status: None,
+            error_code: None,
+            detail: String::new(),
+        }
+    }
 }
 
-#[derive(Debug, Serialize)]
-struct IngestData {
-    format: &'static str,
-    rows: String,
-}
-
-struct ProbeRecorder {
+struct ProbeRecorder<'a> {
+    key: &'a str,
     pace: Duration,
     results: Vec<ProbeResult>,
+    skipped: usize,
 }
 
-impl ProbeRecorder {
-    fn new(pace: Duration) -> Self {
-        Self {
-            pace,
-            results: Vec::new(),
-        }
-    }
-
-    async fn pace_before_probe(&self) {
-        if !self.pace.is_zero() && !self.results.is_empty() {
-            tokio::time::sleep(self.pace).await;
-        }
-    }
-
-    fn record(
+impl ProbeRecorder<'_> {
+    async fn run<T>(
         &mut self,
         scope: ProbeScope,
         name: &str,
         api: &str,
-        required_permission: &str,
-        outcome: Result<(), ProbeFailure>,
-    ) {
-        let result = match outcome {
-            Ok(()) => {
+        permission: &str,
+        future: impl Future<Output = Result<T, ProbeFailure>>,
+    ) -> Option<T> {
+        if !self.pace.is_zero() && !self.results.is_empty() {
+            tokio::time::sleep(self.pace).await;
+        }
+        let (value, failure) = match future.await {
+            Ok(value) => {
                 println!("[PASS] [{scope}] {name} ({api})");
-                ProbeResult {
-                    scope,
-                    name: name.to_string(),
-                    api: api.to_string(),
-                    required_permission: required_permission.to_string(),
-                    failure: None,
-                }
+                (Some(value), None)
             }
-            Err(failure) => {
+            Err(mut failure) => {
+                if !self.key.is_empty() {
+                    failure.summary = failure.summary.replace(self.key, "[redacted]");
+                    failure.detail = failure.detail.replace(self.key, "[redacted]");
+                    failure.error_code = failure
+                        .error_code
+                        .map(|s| s.replace(self.key, "[redacted]"));
+                }
                 println!(
-                    "[FAIL] [{scope}] {name} ({api}) | needs: {required_permission} | {}",
+                    "[FAIL] [{scope}] {name} ({api}) | needs: {permission} | {}",
                     failure.summary
                 );
                 if !failure.detail.is_empty() && failure.detail != failure.summary {
                     println!("       detail: {}", failure.detail);
                 }
-                ProbeResult {
-                    scope,
-                    name: name.to_string(),
-                    api: api.to_string(),
-                    required_permission: required_permission.to_string(),
-                    failure: Some(failure),
-                }
+                (None, Some(failure))
             }
         };
-        self.results.push(result);
+        self.results.push(ProbeResult {
+            scope,
+            name: name.to_owned(),
+            api: api.to_owned(),
+            required_permission: permission.to_owned(),
+            failure,
+        });
+        value
     }
 
-    async fn run_http<Fut>(
-        &mut self,
-        scope: ProbeScope,
-        name: &str,
-        api: &str,
-        required_permission: &str,
-        fut: Fut,
-    ) where
-        Fut: Future<Output = Result<(), ProbeFailure>>,
-    {
-        self.pace_before_probe().await;
-        let outcome = fut.await;
-        self.record(scope, name, api, required_permission, outcome);
-    }
-
-    async fn run_sdk<Fut, T>(
-        &mut self,
-        scope: ProbeScope,
-        name: &str,
-        api: &str,
-        required_permission: &str,
-        fut: Fut,
-    ) -> Option<T>
-    where
-        Fut: Future<Output = Result<T, SdkError>>,
-    {
-        self.pace_before_probe().await;
-        match fut.await {
-            Ok(value) => {
-                self.record(scope, name, api, required_permission, Ok(()));
-                Some(value)
-            }
-            Err(err) => {
-                self.record(
-                    scope,
-                    name,
-                    api,
-                    required_permission,
-                    Err(failure_from_sdk_error(&err)),
-                );
-                None
-            }
-        }
+    fn skip(&mut self, scope: ProbeScope, name: &str, reason: &str) {
+        println!("[SKIP] [{scope}] {name} | {reason}");
+        self.skipped += 1;
     }
 }
 
-struct ProbeContext {
-    config: Config,
-    client: Client,
-    http_client: reqwest::Client,
-    table: Table,
-    probe_table: Table,
+struct ProbeContext<'a> {
+    config: &'a Config,
+    backend: BackendContext<'a>,
+    run_id: Uuid,
+    scratch_table: String,
+    scratch_view: String,
 }
 
-impl ProbeContext {
-    fn new(config: Config, client: Client, http_client: reqwest::Client) -> Self {
-        let table = client
-            .table(&config.table)
-            .with_database(&config.database)
-            .with_schema(&config.schema);
-        let probe_table = client
-            .table(&config.probe_table)
-            .with_database(&config.database)
-            .with_schema(&config.schema);
-        Self {
-            config,
-            client,
-            http_client,
-            table,
-            probe_table,
-        }
+impl ProbeContext<'_> {
+    fn identifier(&self, name: &str) -> String {
+        [&*self.config.database, &*self.config.schema, name]
+            .map(|part| format!("`{}`", part.replace('\\', "\\\\").replace('`', "\\`")))
+            .join(".")
     }
 
-    async fn run_readonly(&self, rec: &mut ProbeRecorder) {
-        let target_ident = self.table.identifier();
-        let db = &self.config.database;
-        let schema = &self.config.schema;
-        let table_name = &self.config.table;
-
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "table-free query (SELECT 1)",
-            "Client::query (POST /v1/statements)",
-            "Statements: read + any Tables: read",
-            self.client.query("SELECT 1 AS ready"),
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "query target table (SELECT)",
-            "Client::query (POST /v1/statements)",
-            "Statements: read + Tables(target): read",
-            self.client.query(format!(
-                "FROM {target_ident} SELECT time, service, name, message, var LIMIT 5"
-            )),
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "aggregate target table",
-            "Client::query (POST /v1/statements)",
-            "Statements: read + Tables(target): read",
-            self.client.query(format!(
-                "FROM {target_ident} GROUP BY service, name AGGREGATE count() AS events ORDER BY events DESC LIMIT 5"
-            )),
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "join target table with VALUES",
-            "Client::query (POST /v1/statements)",
-            "Statements: read + Tables(target): read",
-            self.client.query(format!(
-                "FROM {target_ident} AS e \
-                 JOIN (VALUES ('checkout', 'payments') SELECT $0 AS name, $1 AS team) AS s \
-                 ON e.service = s.name \
-                 GROUP BY s.team, e.name \
-                 AGGREGATE count() AS events LIMIT 5"
-            )),
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "explain query",
-            "Client::query (EXPLAIN)",
-            "Statements: read + Tables(target): read",
-            self.client.query(format!(
-                "EXPLAIN FROM {target_ident} SELECT time, service LIMIT 1"
-            )),
-        )
-        .await;
-
-        let submitted_id = rec
-            .run_sdk(
-                ProbeScope::Readonly,
-                "statement submit + handle refresh/wait",
-                "Statement::with_max_elapsed/with_max_estimated/submit + StatementHandle::refresh/wait",
+    async fn run_readonly(&self, rec: &mut ProbeRecorder<'_>, mode: TestMode) -> bool {
+        use ProbeScope::Readonly as Read;
+        use StatementAction::Finish;
+        let target = self.identifier(&self.config.table);
+        for (name, sql, permission) in [
+            (
+                "table-free query (SELECT 1)",
+                "SELECT 1 AS ready".into(),
+                "Statements: read + any Tables: read",
+            ),
+            (
+                "query target table (SELECT)",
+                format!("FROM {target} SELECT time, service, name, message, var LIMIT 5"),
                 "Statements: read + Tables(target): read",
-                async {
-                    let mut handle = self
-                        .client
-                        .statement(format!("FROM {target_ident} SELECT time, service LIMIT 1"))
-                        .with_max_elapsed(Duration::from_secs(30))
-                        .with_max_estimated(Duration::from_secs(30))
-                        .submit()
-                        .await?;
-                    let id = handle.statement_id();
-                    handle.refresh().await?;
-                    handle.wait().await?;
-                    Ok(id)
-                },
+            ),
+            (
+                "aggregate target table",
+                format!(
+                    "FROM {target} GROUP BY service, name AGGREGATE count() AS events ORDER BY events DESC LIMIT 5"
+                ),
+                "Statements: read + Tables(target): read",
+            ),
+            (
+                "join target table with VALUES",
+                format!(
+                    "FROM {target} AS e JOIN (VALUES ('checkout', 'payments') SELECT $0 AS name, $1 AS team) AS s ON e.service = s.name GROUP BY s.team, e.name AGGREGATE count() AS events LIMIT 5"
+                ),
+                "Statements: read + Tables(target): read",
+            ),
+            (
+                "explain query",
+                format!("EXPLAIN FROM {target} SELECT time, service LIMIT 1"),
+                "Statements: read + Tables(target): read",
+            ),
+        ] {
+            rec.run(
+                Read,
+                name,
+                "POST /v1/statements",
+                permission,
+                self.backend.statement(&sql, Finish),
             )
             .await;
-
-        let handle_id = submitted_id.unwrap_or_else(Uuid::nil);
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "statement handle lookup by uuid",
-            "Client::statement_handle(uuid).refresh() (GET /v1/statements/{id})",
-            "Statements: read + same owning key",
-            async {
-                let mut handle = self.client.statement_handle(handle_id);
-                handle.refresh().await?;
-                Ok(())
-            },
+        }
+        rec.run(
+            Read,
+            "statement submit and lookup",
+            "POST /v1/statements → GET /v1/statements/{id}",
+            "Statements: read + Tables(target): read + same owning key",
+            self.backend.statement(
+                &format!("FROM {target} SELECT time, service LIMIT 1"),
+                StatementAction::Lookup,
+            ),
         )
         .await;
-
-        rec.run_sdk(
-            ProbeScope::Readonly,
+        rec.run(
+            Read,
             "statement with caller statement_id",
-            "Statement::with_statement_id().execute()",
+            "POST /v1/statements",
             "Unrestricted key only (restricted keys get 400)",
-            self.client
-                .statement("SELECT 1 AS ready")
-                .with_statement_id(Uuid::now_v7())
-                .execute(),
+            self.backend
+                .statement("SELECT 1 AS ready", StatementAction::CallerId(self.run_id)),
         )
         .await;
-
-        for (name, stmt, perm) in [
+        for (name, sql, permission) in [
             (
                 "SHOW DATABASES",
-                "SHOW DATABASES".to_string(),
+                "SHOW DATABASES".into(),
                 "Statements: read + Tables(scopedb.system.databases): read",
             ),
             (
                 "SHOW SCHEMAS",
-                "SHOW SCHEMAS".to_string(),
+                "SHOW SCHEMAS".into(),
                 "Statements: read + Tables(scopedb.system.schemas): read",
             ),
             (
                 "SHOW TABLES",
-                "SHOW TABLES".to_string(),
+                "SHOW TABLES".into(),
                 "Statements: read + Tables(scopedb.system.tables,views): read",
             ),
             (
                 "SHOW VIEWS",
-                "SHOW VIEWS".to_string(),
+                "SHOW VIEWS".into(),
                 "Statements: read + Tables(scopedb.system.views): read",
             ),
             (
                 "SHOW JOBS",
-                "SHOW JOBS".to_string(),
+                "SHOW JOBS".into(),
                 "Statements: read + Tables(scopedb.system.jobs): read",
             ),
             (
                 "SHOW CREATE TABLE target",
-                format!("SHOW CREATE TABLE {target_ident}"),
+                format!("SHOW CREATE TABLE {target}"),
                 "Statements: read + Tables(target): read",
             ),
             (
                 "DESCRIBE TABLE target",
-                format!("DESCRIBE TABLE {target_ident}"),
+                format!("DESCRIBE TABLE {target}"),
                 "Statements: read + Tables(target, scopedb.system.columns): read",
             ),
             (
                 "query system.tables",
                 "FROM scopedb.system.tables SELECT database_name, schema_name, table_name LIMIT 5"
-                    .to_string(),
+                    .into(),
                 "Statements: read + Tables(scopedb.system.tables): read",
             ),
         ] {
-            rec.run_sdk(
-                ProbeScope::Readonly,
+            rec.run(
+                Read,
                 name,
-                "Client::query (POST /v1/statements)",
-                perm,
-                self.client.query(stmt),
+                "POST /v1/statements",
+                permission,
+                self.backend.statement(&sql, Finish),
             )
             .await;
         }
 
-        let catalog_root = self.client.catalog();
-        rec.run_sdk(
-            ProbeScope::Readonly,
+        rec.run(
+            Read,
             "catalog root get",
-            "Client::catalog().get() (GET /v1/catalog)",
+            "GET /v1/catalog",
             "Catalog: read",
-            catalog_root.get(),
+            self.backend.catalog_get(CatalogResource::Root),
         )
         .await;
-
-        let catalog_raw = self.client.catalog().raw();
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "catalog root raw get",
-            "Client::catalog().raw().get() (GET /v1/catalog)",
-            "Catalog: read",
-            catalog_raw.get(),
-        )
-        .await;
-
-        let catalog_db = self.client.catalog().database(db);
-        rec.run_sdk(
-            ProbeScope::Readonly,
+        rec.run(
+            Read,
             "catalog database get",
-            "Client::catalog().database(db).get()",
+            "GET /v1/catalog/databases/{db}",
             "Catalog: read",
-            catalog_db.get(),
+            self.backend.catalog_get(CatalogResource::Database),
         )
         .await;
-
-        let catalog_schema = self.client.catalog().schema(db, schema);
-        let schema_snapshot = rec
-            .run_sdk(
-                ProbeScope::Readonly,
+        let schema = rec
+            .run(
+                Read,
                 "catalog schema get",
-                "Client::catalog().schema(db, schema).get()",
+                "GET /v1/catalog/databases/{db}/schemas/{schema}",
                 "Catalog: read",
-                catalog_schema.get(),
+                self.backend.catalog_get(CatalogResource::Schema),
             )
             .await;
-
-        let catalog_table = self.table.catalog();
-        let table_snapshot = rec
-            .run_sdk(
-                ProbeScope::Readonly,
-                "catalog table get",
-                "Table::catalog().get() (GET /v1/catalog/.../tables/{table})",
-                "Catalog: read",
-                catalog_table.get(),
-            )
-            .await;
-
-        if let Some(snap) = &schema_snapshot {
-            if let Some(view) = snap.definition.views.first() {
-                let catalog_view = self.client.catalog().view(db, schema, &view.name);
-                rec.run_sdk(
-                    ProbeScope::Readonly,
-                    "catalog view get",
-                    "Client::catalog().view(db, schema, view).get()",
-                    "Catalog: read",
-                    catalog_view.get(),
-                )
-                .await;
-            } else {
-                println!(
-                    "[SKIP] [readonly] catalog view get (Client::catalog().view(db, schema, view).get()) | no views in {db}.{schema}"
-                );
-            }
-        } else {
-            let catalog_view = self
-                .client
-                .catalog()
-                .view(db, schema, &self.config.probe_view);
-            rec.run_sdk(
-                ProbeScope::Readonly,
+        let view = schema.as_ref().and_then(|snapshot| {
+            snapshot.definition["views"]
+                .as_array()?
+                .iter()
+                .find_map(|view| {
+                    view["name"].as_str().filter(|name| {
+                        !matches!(*name, "" | "." | "..") && !name.chars().any(char::is_control)
+                    })
+                })
+        });
+        let read_scratch_view = schema.is_some() && view.is_none() && mode == TestMode::All;
+        let view = view.or_else(|| schema.is_none().then_some(self.config.probe_view.as_str()));
+        if let Some(view) = view {
+            rec.run(
+                Read,
                 "catalog view get",
-                "Client::catalog().view(db, schema, view).get()",
+                "GET /v1/catalog/.../views/{view}",
                 "Catalog: read",
-                catalog_view.get(),
+                self.backend.catalog_get(CatalogResource::View(view)),
             )
             .await;
+        } else if mode == TestMode::Readonly {
+            rec.skip(Read, "catalog view get", "no usable view in schema");
         }
 
-        let dry_run_table = table_snapshot
-            .as_ref()
-            .map(|snap| snap.definition.clone())
-            .unwrap_or_else(|| sample_catalog_table(table_name));
-        rec.run_sdk(
-            ProbeScope::Readonly,
+        let table = CatalogResource::Table(&self.config.table);
+        let snapshot = rec
+            .run(
+                Read,
+                "catalog table get",
+                "GET /v1/catalog/.../tables/{table}",
+                "Catalog: read",
+                self.backend.catalog_get(table),
+            )
+            .await;
+        let (definition, if_match) = match snapshot {
+            Some(snapshot) => (snapshot.definition, snapshot.etag),
+            None => (
+                json!({"name": self.config.table, "columns": [
+                    {"name": "time", "data_type": "timestamp"},
+                    {"name": "service", "data_type": "string"},
+                    {"name": "name", "data_type": "string"},
+                    {"name": "message", "data_type": "string"},
+                    {"name": "var", "data_type": "object"},
+                ]}),
+                None,
+            ),
+        };
+        rec.run(
+            Read,
             "catalog table apply dry-run preview",
-            "Table::catalog().apply(..., dry_run=true) (PUT /v1/catalog/...?dry_run=true)",
-            "Catalog: write (proxy gates all PUT/DELETE regardless of dry_run)",
-            catalog_table.apply(
-                &dry_run_table,
+            "PUT /v1/catalog/.../tables/{table}?dry_run=true",
+            "Catalog: write",
+            self.backend.catalog_apply(
+                table,
+                &definition,
                 CatalogOptions {
                     dry_run: true,
-                    if_match: table_snapshot.as_ref().map(|s| s.etag.clone()),
+                    if_match,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await;
+        rec.run(
+            Read,
+            "catalog target table delete dry-run preview",
+            "DELETE /v1/catalog/.../tables/{table}?dry_run=true",
+            "Catalog: write",
+            self.backend.catalog_delete(
+                table,
+                CatalogOptions {
+                    dry_run: true,
+                    allow_destructive: true,
                     ..Default::default()
                 },
             ),
         )
         .await;
 
-        rec.run_sdk(
-            ProbeScope::Readonly,
-            "catalog target table delete dry-run preview",
-            "Table::catalog().delete(dry_run=true) (DELETE /v1/catalog/...?dry_run=true)",
-            "Catalog: write (proxy gates all PUT/DELETE regardless of dry_run)",
-            catalog_table.delete(CatalogOptions {
-                dry_run: true,
-                allow_destructive: true,
-                ..Default::default()
-            }),
-        )
-        .await;
-
-        let db_path = encode_segment(db);
-        let schema_path = encode_segment(schema);
+        let db = encode_segment(&self.config.database);
+        let schema = encode_segment(&self.config.schema);
         for (name, path) in [
-            ("legacy list databases", "v1/databases".to_string()),
-            (
-                "legacy list schemas",
-                format!("v1/databases/{db_path}/schemas"),
-            ),
+            ("legacy list databases", "v1/databases".into()),
+            ("legacy list schemas", format!("v1/databases/{db}/schemas")),
             (
                 "legacy list tables",
-                format!("v1/databases/{db_path}/schemas/{schema_path}/tables"),
+                format!("v1/databases/{db}/schemas/{schema}/tables"),
             ),
         ] {
-            rec.run_http(
-                ProbeScope::Readonly,
+            rec.run(
+                Read,
                 name,
                 &format!("GET /{path}"),
                 "Catalog: read",
-                self.http_get(&path),
+                self.backend.raw_request("GET", &path, None),
             )
             .await;
         }
+        read_scratch_view
     }
 
-    async fn run_writeonly(&self, rec: &mut ProbeRecorder) {
-        let target_ident = self.table.identifier();
-        let probe_ident = self.probe_table.identifier();
-        let db = &self.config.database;
-        let schema = &self.config.schema;
-        let table_name = &self.config.table;
-        let probe_table_name = &self.config.probe_table;
-        let probe_view_name = &self.config.probe_view;
-
-        let single_row = serde_json::to_string(&sample_event("writeonly-append"))
-            .expect("event serialization succeeds");
-        rec.run_sdk(
-            ProbeScope::Writeonly,
-            "table append single row",
-            "Table::append (POST /v1/catalog/.../tables/{table}/ingest)",
-            "Tables(target): write",
-            self.table.append(single_row),
-        )
-        .await;
-
-        let stream_rows = vec![
-            sample_event("writeonly-stream-1"),
-            sample_event("writeonly-stream-2"),
-        ];
-        rec.run_sdk(
-            ProbeScope::Writeonly,
-            "table append_stream batch",
-            "Table::append_stream().send_all/shutdown (POST /v1/catalog/.../ingest)",
-            "Tables(target): write",
-            async {
-                let stream = self.table.append_stream().build()?;
-                if let Err(err) = stream.send_all(&stream_rows).await {
-                    let _ = stream.shutdown().await;
-                    return Err(err);
-                }
-                stream.shutdown().await?;
-                Ok(())
-            },
-        )
-        .await;
-
-        let legacy_rows_path = format!(
-            "v1/databases/{}/schemas/{}/tables/{}/rows",
-            encode_segment(db),
-            encode_segment(schema),
-            encode_segment(table_name),
-        );
-        let legacy_ndjson = format!(
-            "{}\n",
-            serde_json::to_string(&sample_event("writeonly-legacy-rows"))
-                .expect("event serialization succeeds")
-        );
-        rec.run_http(
-            ProbeScope::Writeonly,
-            "legacy append rows",
-            &format!("POST /{legacy_rows_path}"),
-            "Tables(target): write",
-            self.http_post_ndjson(&legacy_rows_path, legacy_ndjson),
-        )
-        .await;
-
-        let ingest_payload = IngestRequest {
-            data: IngestData {
-                format: "json",
-                rows: serde_json::to_string(&json!({
-                    "service": "checkout",
-                    "name": "permission_probe",
-                    "message": "POST /v1/ingest permission probe",
-                    "probe": true
-                }))
-                .expect("ingest row serialization succeeds"),
-            },
-            statement: format!(
-                "SELECT NOW() AS time, $0['service']::string AS service, \
-                 $0['name']::string AS name, $0['message']::string AS message, \
-                 $0::object AS var INSERT INTO {target_ident}"
-            ),
+    async fn run_writeonly(
+        &self,
+        rec: &mut ProbeRecorder<'_>,
+        mode: TestMode,
+        read_scratch_view: bool,
+    ) {
+        use ProbeScope::{ReadWrite, Writeonly as Write};
+        use StatementAction::Finish;
+        let target = self.identifier(&self.config.table);
+        let event = |tag: &str| {
+            json!({
+                "time": jiff::Timestamp::now().to_string(),
+                "service": "checkout",
+                "name": "permission_probe",
+                "message": format!("API key permission probe ({tag})"),
+                "var": {"probe": true, "run_id": self.run_id, "tag": tag},
+            })
         };
-        rec.run_http(
-            ProbeScope::Writeonly,
-            "transform ingest (basic_ingest path)",
+        rec.run(
+            Write,
+            "table append single row",
+            "POST /v1/catalog/.../tables/{table}/ingest",
+            "Tables(target): write",
+            self.backend.append(&[event("append")], false),
+        )
+        .await;
+        rec.run(
+            Write,
+            "table append two rows",
+            "POST /v1/catalog/.../tables/{table}/ingest",
+            "Tables(target): write",
+            self.backend
+                .append(&[event("batch-1"), event("batch-2")], true),
+        )
+        .await;
+        let legacy = format!(
+            "v1/databases/{}/schemas/{}/tables/{}/rows",
+            encode_segment(&self.config.database),
+            encode_segment(&self.config.schema),
+            encode_segment(&self.config.table)
+        );
+        rec.run(
+            Write,
+            "legacy append rows",
+            &format!("POST /{legacy}"),
+            "Tables(target): write",
+            self.backend.raw_request(
+                "POST",
+                &legacy,
+                Some(("application/x-ndjson", format!("{}\n", event("legacy")))),
+            ),
+        )
+        .await;
+        let ingest_payload = json!({
+            "data": {"format": "json", "rows": event("transform").to_string()},
+            "statement": format!("SELECT NOW() AS time, $0['service']::string AS service, $0['name']::string AS name, $0['message']::string AS message, $0['var']::object AS var INSERT INTO {target}"),
+        });
+        rec.run(
+            Write,
+            "transform ingest",
             "POST /v1/ingest",
-            "Unrestricted key only (proxy denies /v1/ingest for all restricted keys)",
-            self.http_post_json("v1/ingest", &ingest_payload),
+            "Unrestricted key only (proxy denies /v1/ingest for restricted keys)",
+            self.backend.raw_request(
+                "POST",
+                "v1/ingest",
+                Some(("application/json", ingest_payload.to_string())),
+            ),
         )
         .await;
 
-        rec.run_sdk(
-            ProbeScope::Writeonly,
+        let insert = |tag: &str| {
+            let metadata = json!({"probe": true, "run_id": self.run_id, "tag": tag});
+            format!(
+                "SELECT NOW() AS time, 'checkout' AS service, 'permission_probe' AS name, '{tag} permission probe' AS message, PARSE_JSON('{metadata}')::object AS var INSERT INTO {target}"
+            )
+        };
+        let statement_write = "Statements: read + Tables(target): write";
+        rec.run(
+            Write,
             "ScopeQL INSERT without table read",
-            "Client::query (SELECT ... INSERT INTO target)",
-            "Statements: read + Tables(target): write",
-            self.client.query(format!(
-                "SELECT NOW() AS time, 'checkout' AS service, 'permission_probe' AS name, \
-                 'ScopeQL INSERT probe' AS message, PARSE_JSON('{{\"probe\":true}}')::object AS var \
-                 INSERT INTO {target_ident}"
-            )),
+            "POST /v1/statements",
+            statement_write,
+            self.backend.statement(&insert("insert"), Finish),
+        )
+        .await;
+        rec.run(
+            Write,
+            "submit and cancel write statement",
+            "POST /v1/statements → POST /v1/statements/{id}/cancel",
+            "Statements: read+write + Tables(target): write + same owning key",
+            self.backend
+                .statement(&insert("cancel"), StatementAction::Cancel),
         )
         .await;
 
-        let submitted = rec
-            .run_sdk(
-                ProbeScope::Writeonly,
-                "submit write statement for cancel probe",
-                "Statement::submit() (POST /v1/statements)",
-                "Statements: read + Tables(target): write",
-                self.client
-                    .statement(format!(
-                        "SELECT NOW() AS time, 'checkout' AS service, 'permission_probe_cancel' AS name, \
-                         'cancel probe' AS message, PARSE_JSON('{{\"probe\":true}}')::object AS var \
-                         INSERT INTO {target_ident}"
-                    ))
-                    .submit(),
+        let ddl = self.identifier(&format!("{}_ddl", self.scratch_table));
+        let ddl_permission = "Unrestricted key only (restricted keys reject DDL)";
+        if rec
+            .run(
+                Write,
+                "DDL CREATE TABLE probe table",
+                "POST /v1/statements",
+                ddl_permission,
+                self.backend
+                    .statement(&format!("CREATE TABLE {ddl} (id int, note string)"), Finish),
+            )
+            .await
+            .is_some()
+        {
+            rec.run(
+                Write,
+                "DDL DROP TABLE probe table",
+                "POST /v1/statements",
+                ddl_permission,
+                self.backend.statement(&format!("DROP TABLE {ddl}"), Finish),
             )
             .await;
+        } else {
+            rec.skip(
+                Write,
+                "DDL DROP TABLE probe table",
+                "create did not succeed",
+            );
+        }
 
-        rec.run_sdk(
-            ProbeScope::Writeonly,
-            "statement cancel",
-            "StatementHandle::cancel() (POST /v1/statements/{id}/cancel)",
-            "Statements: write + same owning key",
-            async {
-                let mut handle = match submitted {
-                    Some(handle) => handle,
-                    None => self.client.statement_handle(Uuid::nil()),
-                };
-                handle.cancel().await?;
-                Ok(())
-            },
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::Writeonly,
-            "DDL CREATE TABLE probe table",
-            "Client::query (CREATE TABLE IF NOT EXISTS)",
-            "Unrestricted key only (restricted keys reject DDL)",
-            self.client.query(format!(
-                "CREATE TABLE IF NOT EXISTS {probe_ident} (id int, note string)"
-            )),
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::Writeonly,
-            "SDK Table::drop probe table",
-            "Table::drop() (DROP TABLE via POST /v1/statements)",
-            "Unrestricted key only (restricted keys reject DDL)",
-            self.probe_table.drop(),
-        )
-        .await;
-
-        let probe_table_def = sample_catalog_table(probe_table_name);
-        let probe_table_res = self.client.catalog().table(db, schema, probe_table_name);
-        rec.run_sdk(
-            ProbeScope::Writeonly,
-            "catalog create probe table",
-            "Catalog::table(probe).apply(dry_run=false) (PUT /v1/catalog/...)",
-            "Catalog: write",
-            probe_table_res.apply(&probe_table_def, CatalogOptions::default()),
-        )
-        .await;
-
-        let probe_view_def = CatalogView {
-            name: probe_view_name.clone(),
-            statement: format!("FROM {probe_ident} SELECT id, note"),
-            comment: Some("scopedb-practice permission probe view".to_string()),
+        let table = CatalogResource::Table(&self.scratch_table);
+        let definition = json!({"name": self.scratch_table, "columns": [{"name": "id", "data_type": "int"}, {"name": "note", "data_type": "string"}]});
+        if rec
+            .run(
+                Write,
+                "catalog create probe table",
+                "PUT /v1/catalog/.../tables/{table}",
+                "Catalog: write",
+                self.backend
+                    .catalog_apply(table, &definition, CatalogOptions::default()),
+            )
+            .await
+            .is_none()
+        {
+            rec.skip(
+                Write,
+                "dependent catalog checks",
+                "probe table create did not succeed",
+            );
+            if read_scratch_view {
+                rec.skip(
+                    ReadWrite,
+                    "catalog view get",
+                    "probe table create did not succeed",
+                );
+            }
+            return;
+        }
+        if mode == TestMode::All {
+            rec.run(
+                ReadWrite,
+                "catalog read-then-apply ETag roundtrip",
+                "GET → PUT (dry run) → PUT /v1/catalog/.../tables/{table}",
+                "Catalog: read + Catalog: write",
+                async {
+                    let snapshot = self.backend.catalog_get(table).await?;
+                    let etag = snapshot.etag.ok_or_else(|| {
+                        ProbeFailure::local("catalog read did not provide an ETag")
+                    })?;
+                    let preview_etag = self
+                        .backend
+                        .catalog_apply(
+                            table,
+                            &snapshot.definition,
+                            CatalogOptions {
+                                dry_run: true,
+                                if_match: Some(etag),
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            ProbeFailure::local("catalog preview did not provide an ETag")
+                        })?;
+                    self.backend
+                        .catalog_apply(
+                            table,
+                            &snapshot.definition,
+                            CatalogOptions {
+                                if_match: Some(preview_etag),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                },
+            )
+            .await;
+        }
+        let view = CatalogResource::View(&self.scratch_view);
+        let view_definition = json!({"name": self.scratch_view, "statement": format!("FROM {} SELECT id, note", self.identifier(&self.scratch_table))});
+        let delete_options = CatalogOptions {
+            allow_destructive: true,
+            ..Default::default()
         };
-        let probe_view_res = self.client.catalog().view(db, schema, probe_view_name);
-        rec.run_sdk(
-            ProbeScope::Writeonly,
-            "catalog create probe view",
-            "Catalog::view(probe).apply(dry_run=false) (PUT /v1/catalog/.../views/...)",
-            "Catalog: write",
-            probe_view_res.apply(&probe_view_def, CatalogOptions::default()),
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::Writeonly,
-            "catalog delete probe view",
-            "Catalog::view(probe).delete(allow_destructive=true) (DELETE /v1/catalog/...)",
-            "Catalog: write",
-            probe_view_res.delete(CatalogOptions {
-                allow_destructive: true,
-                ..Default::default()
-            }),
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::Writeonly,
+        if rec
+            .run(
+                Write,
+                "catalog create probe view",
+                "PUT /v1/catalog/.../views/{view}",
+                "Catalog: write",
+                self.backend
+                    .catalog_apply(view, &view_definition, CatalogOptions::default()),
+            )
+            .await
+            .is_some()
+        {
+            if read_scratch_view {
+                rec.run(
+                    ReadWrite,
+                    "catalog view get",
+                    "GET /v1/catalog/.../views/{view}",
+                    "Catalog: read",
+                    self.backend.catalog_get(view),
+                )
+                .await;
+            }
+            rec.run(
+                Write,
+                "catalog delete probe view",
+                "DELETE /v1/catalog/.../views/{view}",
+                "Catalog: write",
+                self.backend.catalog_delete(view, delete_options.clone()),
+            )
+            .await;
+        } else {
+            if read_scratch_view {
+                rec.skip(
+                    ReadWrite,
+                    "catalog view get",
+                    "probe view create did not succeed",
+                );
+            }
+            rec.skip(
+                Write,
+                "catalog delete probe view",
+                "probe view create did not succeed",
+            );
+        }
+        rec.run(
+            Write,
             "catalog delete probe table",
-            "Catalog::table(probe).delete(allow_destructive=true) (DELETE /v1/catalog/...)",
+            "DELETE /v1/catalog/.../tables/{table}",
             "Catalog: write",
-            probe_table_res.delete(CatalogOptions {
-                allow_destructive: true,
-                ..Default::default()
-            }),
+            self.backend.catalog_delete(table, delete_options),
         )
         .await;
-    }
-
-    async fn run_combined_read_write(&self, rec: &mut ProbeRecorder) {
-        let target_ident = self.table.identifier();
-
-        rec.run_sdk(
-            ProbeScope::ReadWrite,
-            "ScopeQL read+write query (FROM ... INSERT INTO ...)",
-            "Client::query (FROM target ... INSERT INTO target)",
-            "Statements: read + Tables(target): read+write",
-            self.client.query(format!(
-                "FROM {target_ident} SELECT time, service, name, message, var LIMIT 1 INSERT INTO {target_ident}"
-            )),
-        )
-        .await;
-
-        rec.run_sdk(
-            ProbeScope::ReadWrite,
-            "catalog read-then-apply ETag roundtrip",
-            "Table::catalog().get() -> apply(if_match=etag)",
-            "Catalog: read + Catalog: write",
-            async {
-                let resource = self.table.catalog();
-                let snapshot = resource.get().await?;
-                let preview = resource
-                    .apply(
-                        &snapshot.definition,
-                        CatalogOptions {
-                            dry_run: true,
-                            if_match: Some(snapshot.etag),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                resource
-                    .apply(
-                        &snapshot.definition,
-                        CatalogOptions {
-                            if_match: Some(preview.etag),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                Ok(())
-            },
-        )
-        .await;
-    }
-
-    async fn http_get(&self, relative_path: &str) -> Result<(), ProbeFailure> {
-        let url = join_endpoint_url(&self.config.endpoint, relative_path)?;
-        let auth = bearer_header(&self.config.api_key)?;
-        let response = self
-            .http_client
-            .get(url)
-            .header(AUTHORIZATION, auth)
-            .send()
-            .await
-            .map_err(|err| failure_from_reqwest(relative_path, err))?;
-        decode_http_response(response).await
-    }
-
-    async fn http_post_json<T: Serialize>(
-        &self,
-        relative_path: &str,
-        payload: &T,
-    ) -> Result<(), ProbeFailure> {
-        let url = join_endpoint_url(&self.config.endpoint, relative_path)?;
-        let auth = bearer_header(&self.config.api_key)?;
-        let response = self
-            .http_client
-            .post(url)
-            .header(AUTHORIZATION, auth)
-            .header(CONTENT_TYPE, "application/json")
-            .json(payload)
-            .send()
-            .await
-            .map_err(|err| failure_from_reqwest(relative_path, err))?;
-        decode_http_response(response).await
-    }
-
-    async fn http_post_ndjson(
-        &self,
-        relative_path: &str,
-        ndjson: String,
-    ) -> Result<(), ProbeFailure> {
-        let url = join_endpoint_url(&self.config.endpoint, relative_path)?;
-        let auth = bearer_header(&self.config.api_key)?;
-        let response = self
-            .http_client
-            .post(url)
-            .header(AUTHORIZATION, auth)
-            .header(CONTENT_TYPE, "application/x-ndjson")
-            .body(ndjson)
-            .send()
-            .await
-            .map_err(|err| failure_from_reqwest(relative_path, err))?;
-        decode_http_response(response).await
     }
 }
 
 pub async fn run_permission_tests(
     config: &Config,
     mode: TestMode,
-) -> Result<TestModeReport, Box<dyn StdError>> {
-    let http_client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()?;
-
-    let client = Client::builder(&config.endpoint)
-        .api_key(&config.api_key)
-        .http_client(http_client.clone())
-        .build()?;
-
-    let ctx = ProbeContext::new(config.clone(), client, http_client);
-    let mut rec = ProbeRecorder::new(config.pace);
-
-    println!(
-        "Running scopedb-practice API permission test mode: {mode} (target: {}, probe table: {})",
-        ctx.table.identifier(),
-        ctx.probe_table.identifier(),
-    );
-
-    match mode {
-        TestMode::Readonly => {
-            ctx.run_readonly(&mut rec).await;
-        }
-        TestMode::Writeonly => {
-            ctx.run_writeonly(&mut rec).await;
-        }
-        TestMode::All => {
-            ctx.run_readonly(&mut rec).await;
-            ctx.run_writeonly(&mut rec).await;
-            ctx.run_combined_read_write(&mut rec).await;
+    transport: Transport,
+) -> Result<TestModeReport, Box<dyn Error>> {
+    for part in [
+        &config.database,
+        &config.schema,
+        &config.table,
+        &config.probe_table,
+        &config.probe_view,
+    ] {
+        if matches!(part.as_str(), "" | "." | "..") || part.chars().any(char::is_control) {
+            return Err("database, schema, table, and scratch prefixes must be non-empty identifiers without control characters".into());
         }
     }
-
+    let backend = BackendContext::new(config, transport).map_err(|err| err.summary)?;
+    let run_id = Uuid::now_v7();
+    let ctx = ProbeContext {
+        config,
+        backend,
+        run_id,
+        scratch_table: format!("{}_{}", config.probe_table, run_id.simple()),
+        scratch_view: format!("{}_{}", config.probe_view, run_id.simple()),
+    };
+    let mut rec = ProbeRecorder {
+        key: &config.api_key,
+        pace: config.pace,
+        results: Vec::new(),
+        skipped: 0,
+    };
+    println!(
+        "Running API key permission tests: {mode} via {transport:?} (target: {})",
+        ctx.identifier(&config.table)
+    );
+    if mode != TestMode::Readonly {
+        println!(
+            "This run appends sample data (var.run_id = {run_id}). Scratch objects: {}_ddl, {}, {}",
+            ctx.scratch_table, ctx.scratch_table, ctx.scratch_view
+        );
+    }
+    let read_scratch_view = mode != TestMode::Writeonly && ctx.run_readonly(&mut rec, mode).await;
+    if mode != TestMode::Readonly {
+        ctx.run_writeonly(&mut rec, mode, read_scratch_view).await;
+    }
+    if mode == TestMode::All {
+        let target = ctx.identifier(&config.table);
+        rec.run(ProbeScope::ReadWrite, "ScopeQL read and insert a probe row", "POST /v1/statements", "Statements: read + Tables(target): read+write",
+            ctx.backend.statement(&format!("FROM {target} WHERE var['run_id']::string = '{run_id}' SELECT time, service, name, message, var LIMIT 1 INSERT INTO {target}"), StatementAction::Finish),
+        ).await;
+    }
     let report = TestModeReport {
         mode,
         results: rec.results,
+        skipped: rec.skipped,
     };
     print_summary(&report);
     Ok(report)
@@ -919,15 +769,18 @@ pub async fn run_permission_tests(
 fn print_summary(report: &TestModeReport) {
     println!();
     println!(
-        "=== Permission Test Summary (mode: {}, total: {}, passed: {}, failed: {}) ===",
+        "=== Permission Test Summary (mode: {}, total: {}, passed: {}, failed: {}, skipped: {}) ===",
         report.mode,
-        report.results.len(),
+        report.results.len() + report.skipped_count(),
         report.passed_count(),
-        report.failed_count()
+        report.failed_count(),
+        report.skipped_count()
     );
 
     if report.failed_count() == 0 {
-        println!("All API checks passed.");
+        if report.skipped_count() == 0 {
+            println!("All API checks passed.");
+        }
         return;
     }
 
@@ -960,94 +813,6 @@ fn print_summary(report: &TestModeReport) {
     }
 }
 
-fn sample_event(tag: &str) -> JsonValue {
-    json!({
-        "time": jiff::Timestamp::now().to_string(),
-        "service": "checkout",
-        "name": "permission_probe",
-        "message": format!("API key permission probe ({tag})"),
-        "var": {
-            "probe": true,
-            "tag": tag
-        }
-    })
-}
-
-fn sample_catalog_table(name: &str) -> CatalogTable {
-    CatalogTable {
-        name: name.to_string(),
-        comment: Some("scopedb-practice permission probe table".to_string()),
-        columns: vec![
-            CatalogColumn {
-                name: "id".to_string(),
-                data_type: DataType::Int,
-                expression: None,
-                comment: None,
-                indexes: Vec::new(),
-            },
-            CatalogColumn {
-                name: "note".to_string(),
-                data_type: DataType::String,
-                expression: None,
-                comment: None,
-                indexes: Vec::new(),
-            },
-        ],
-        partition_by: Vec::new(),
-        cluster_by: Vec::new(),
-        distinct: CatalogDistinct::default(),
-        retention_days: None,
-        storage: None,
-    }
-}
-
-fn failure_from_sdk_error(err: &SdkError) -> ProbeFailure {
-    let http_status = err.http_status().map(|s| s.as_u16());
-    let error_code = err.code().map(str::to_string);
-    let mut detail_parts = vec![format!("kind={}", err.kind())];
-    if let Some(req_id) = err.request_id() {
-        detail_parts.push(format!("request_id={req_id}"));
-    }
-    if let Some(source) = err.source() {
-        detail_parts.push(format!("source={source:#}"));
-    }
-    ProbeFailure {
-        summary: err.to_string(),
-        http_status,
-        error_code,
-        detail: detail_parts.join(", "),
-    }
-}
-
-fn failure_from_reqwest(path: &str, err: reqwest::Error) -> ProbeFailure {
-    ProbeFailure {
-        summary: format!("request to /{path} failed: {err}"),
-        http_status: err.status().map(|s| s.as_u16()),
-        error_code: None,
-        detail: String::new(),
-    }
-}
-
-async fn decode_http_response(response: reqwest::Response) -> Result<(), ProbeFailure> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    let body = response.text().await.unwrap_or_default();
-    let (error_code, message) = extract_error_fields(&body);
-    let summary = match message {
-        Some(msg) => format!("HTTP {}: {msg}", status.as_u16()),
-        None if !body.trim().is_empty() => format!("HTTP {}: {}", status.as_u16(), body.trim()),
-        None => format!("HTTP {}", status.as_u16()),
-    };
-    Err(ProbeFailure {
-        summary,
-        http_status: Some(status.as_u16()),
-        error_code,
-        detail: body.trim().to_string(),
-    })
-}
-
 fn extract_error_fields(body: &str) -> (Option<String>, Option<String>) {
     let Ok(val) = serde_json::from_str::<JsonValue>(body) else {
         return (None, None);
@@ -1076,14 +841,15 @@ fn extract_error_fields(body: &str) -> (Option<String>, Option<String>) {
 
 fn join_endpoint_url(endpoint: &str, relative_path: &str) -> Result<Url, ProbeFailure> {
     let mut base = Url::parse(endpoint).map_err(|err| ProbeFailure {
-        summary: format!("invalid endpoint URL '{endpoint}': {err}"),
+        summary: format!("invalid endpoint URL: {err}"),
         http_status: None,
         error_code: None,
         detail: String::new(),
     })?;
     if !base.path().ends_with('/') {
-        let path = format!("{}/", base.path());
-        base.set_path(&path);
+        base.path_segments_mut()
+            .map_err(|_| ProbeFailure::local("endpoint URL must have a host"))?
+            .push("");
     }
     base.join(relative_path).map_err(|err| ProbeFailure {
         summary: format!("failed to join path '{relative_path}': {err}"),

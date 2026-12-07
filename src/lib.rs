@@ -28,6 +28,7 @@ use std::time::UNIX_EPOCH;
 
 use clap::Args;
 use clap::Parser;
+use clap::Subcommand;
 use scopedb_client::Client;
 use scopedb_client::Table;
 use serde_json::Value as JsonValue;
@@ -38,6 +39,7 @@ pub use test_mode::ProbeResult;
 pub use test_mode::ProbeScope;
 pub use test_mode::TestMode;
 pub use test_mode::TestModeReport;
+pub use test_mode::Transport;
 pub use test_mode::run_permission_tests;
 
 pub const DEFAULT_DATABASE: &str = "scopedb";
@@ -81,10 +83,36 @@ pub struct TableArgs {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "scopedb-practice",
-    about = "Bulk-import random events into ScopeDB using the SDK append stream",
-    after_help = "Required environment variables:\n  SCOPEDB_ENDPOINT  HTTPS base URL of the ScopeDB workspace API\n  SCOPEDB_API_KEY   Bearer API key for the workspace"
+    about = "Bulk-import random events into ScopeDB or check API key permissions",
+    after_help = "Required environment variables:\n  SCOPEDB_ENDPOINT  HTTPS base URL of the ScopeDB workspace API\n  SCOPEDB_API_KEY   Bearer API key for the workspace",
+    args_conflicts_with_subcommands = true
 )]
 pub struct CliArgs {
+    #[command(flatten)]
+    pub bulk: BulkArgs,
+
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum CliCommand {
+    #[command(about = "Run API key permission checks")]
+    Permissions {
+        #[arg(long, value_enum, help = "Select which permission checks to run")]
+        mode: TestMode,
+
+        #[arg(long, value_enum, default_value_t = Transport::Sdk, help = "API transport to use")]
+        transport: Transport,
+
+        #[command(flatten)]
+        args: PermissionArgs,
+    },
+}
+
+#[derive(Debug, Clone, Parser)]
+#[command(name = "scopedb-practice")]
+pub struct BulkArgs {
     #[command(flatten)]
     pub target: TableArgs,
 
@@ -127,34 +155,35 @@ pub struct CliArgs {
         help = "Maximum flush delay (e.g. 500ms, 1s, 2s)"
     )]
     pub flush_interval: Duration,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PermissionArgs {
+    #[command(flatten)]
+    pub target: TableArgs,
 
     #[arg(
         long,
-        value_enum,
-        help = "Run API key permission test suite (readonly, writeonly, or all)"
-    )]
-    pub test_mode: Option<TestMode>,
-
-    #[arg(
-        long,
+        value_name = "PREFIX",
         default_value = DEFAULT_PROBE_TABLE,
         value_parser = parse_non_empty_string,
-        help = "Scratch table name for DDL/catalog write probes in --test-mode"
+        help = "Prefix for generated scratch table names"
     )]
     pub probe_table: String,
 
     #[arg(
         long,
+        value_name = "PREFIX",
         default_value = DEFAULT_PROBE_VIEW,
         value_parser = parse_non_empty_string,
-        help = "Scratch view name for catalog probes in --test-mode"
+        help = "Prefix for generated scratch view names"
     )]
     pub probe_view: String,
 
     #[arg(
         long,
         default_value_t = 0,
-        help = "Optional delay in milliseconds between API probes in --test-mode"
+        help = "Delay in milliseconds between API probes"
     )]
     pub pace_ms: u64,
 }
@@ -171,39 +200,35 @@ pub struct Config {
     pub batch_bytes: usize,
     pub max_batch_rows: usize,
     pub flush_interval: Duration,
-    pub test_mode: Option<TestMode>,
     pub probe_table: String,
     pub probe_view: String,
     pub pace: Duration,
 }
 
 impl Config {
-    pub fn from_env_and_args() -> Result<Self, Box<dyn Error>> {
-        let cli = CliArgs::parse();
+    pub fn from_env_and_bulk_args(args: BulkArgs) -> Result<Self, Box<dyn Error>> {
         let endpoint = required_env("SCOPEDB_ENDPOINT")?;
         let api_key = required_env("SCOPEDB_API_KEY")?;
-        Ok(Self::from_credentials_and_cli(endpoint, api_key, cli))
+        Ok(Self::from_credentials_and_bulk_args(
+            endpoint, api_key, args,
+        ))
+    }
+
+    pub fn from_env_and_permission_args(args: PermissionArgs) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            probe_table: args.probe_table,
+            probe_view: args.probe_view,
+            pace: Duration::from_millis(args.pace_ms),
+            ..Self::from_env_and_table_args(args.target)?
+        })
     }
 
     pub fn from_env_and_table_args(target: TableArgs) -> Result<Self, Box<dyn Error>> {
         let endpoint = required_env("SCOPEDB_ENDPOINT")?;
         let api_key = required_env("SCOPEDB_API_KEY")?;
-        Ok(Self {
-            endpoint,
-            api_key,
-            database: target.database,
-            schema: target.schema,
-            table: target.table,
-            bulk_rows: DEFAULT_BULK_ROWS,
-            backup_file: PathBuf::from(DEFAULT_BACKUP_FILE),
-            batch_bytes: DEFAULT_BATCH_BYTES,
-            max_batch_rows: DEFAULT_MAX_BATCH_ROWS,
-            flush_interval: DEFAULT_FLUSH_INTERVAL,
-            test_mode: None,
-            probe_table: DEFAULT_PROBE_TABLE.to_string(),
-            probe_view: DEFAULT_PROBE_VIEW.to_string(),
-            pace: Duration::ZERO,
-        })
+        Ok(Self::from_credentials_and_table_args(
+            endpoint, api_key, target,
+        ))
     }
 
     pub fn from_credentials_and_iter<I, S>(
@@ -215,29 +240,45 @@ impl Config {
         I: IntoIterator<Item = S>,
         S: Into<std::ffi::OsString> + Clone,
     {
-        let cli = CliArgs::try_parse_from(
+        let args = BulkArgs::try_parse_from(
             std::iter::once(std::ffi::OsString::from("scopedb-practice"))
                 .chain(args.into_iter().map(Into::into)),
         )?;
-        Ok(Self::from_credentials_and_cli(endpoint, api_key, cli))
+        Ok(Self::from_credentials_and_bulk_args(
+            endpoint, api_key, args,
+        ))
     }
 
-    pub fn from_credentials_and_cli(endpoint: String, api_key: String, cli: CliArgs) -> Self {
+    fn from_credentials_and_bulk_args(endpoint: String, api_key: String, args: BulkArgs) -> Self {
+        Self {
+            bulk_rows: args.bulk_rows,
+            backup_file: args.backup_file,
+            batch_bytes: args.batch_bytes,
+            max_batch_rows: args.max_batch_rows,
+            flush_interval: args.flush_interval,
+            ..Self::from_credentials_and_table_args(endpoint, api_key, args.target)
+        }
+    }
+
+    fn from_credentials_and_table_args(
+        endpoint: String,
+        api_key: String,
+        target: TableArgs,
+    ) -> Self {
         Self {
             endpoint,
             api_key,
-            database: cli.target.database,
-            schema: cli.target.schema,
-            table: cli.target.table,
-            bulk_rows: cli.bulk_rows,
-            backup_file: cli.backup_file,
-            batch_bytes: cli.batch_bytes,
-            max_batch_rows: cli.max_batch_rows,
-            flush_interval: cli.flush_interval,
-            test_mode: cli.test_mode,
-            probe_table: cli.probe_table,
-            probe_view: cli.probe_view,
-            pace: Duration::from_millis(cli.pace_ms),
+            database: target.database,
+            schema: target.schema,
+            table: target.table,
+            bulk_rows: DEFAULT_BULK_ROWS,
+            backup_file: PathBuf::from(DEFAULT_BACKUP_FILE),
+            batch_bytes: DEFAULT_BATCH_BYTES,
+            max_batch_rows: DEFAULT_MAX_BATCH_ROWS,
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
+            probe_table: DEFAULT_PROBE_TABLE.to_string(),
+            probe_view: DEFAULT_PROBE_VIEW.to_string(),
+            pace: Duration::ZERO,
         }
     }
 }

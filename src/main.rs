@@ -14,6 +14,9 @@
 
 use std::error::Error;
 
+use clap::Parser;
+use scopedb_practice::CliArgs;
+use scopedb_practice::CliCommand;
 use scopedb_practice::Config;
 use scopedb_practice::run_bulk_import;
 use scopedb_practice::run_permission_tests;
@@ -27,10 +30,15 @@ async fn main() {
 }
 
 async fn try_main() -> Result<(), Box<dyn Error>> {
-    let config = Config::from_env_and_args()?;
-    match config.test_mode {
-        Some(mode) => {
-            let report = run_permission_tests(&config, mode).await?;
+    let cli = CliArgs::parse();
+    match cli.command {
+        Some(CliCommand::Permissions {
+            mode,
+            transport,
+            args,
+        }) => {
+            let config = Config::from_env_and_permission_args(args)?;
+            let report = run_permission_tests(&config, mode, transport).await?;
             if report.failed_count() > 0 {
                 return Err(format!(
                     "{} of {} API checks failed in {} mode",
@@ -42,6 +50,7 @@ async fn try_main() -> Result<(), Box<dyn Error>> {
             }
         }
         None => {
+            let config = Config::from_env_and_bulk_args(cli.bulk)?;
             run_bulk_import(&config).await?;
         }
     }

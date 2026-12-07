@@ -43,10 +43,6 @@ All optional settings are passed via command-line arguments:
 | `--batch-bytes <BYTES>` | `4194304` (4 MiB) | Target NDJSON payload size per batch (`AppendStreamBuilder::target_batch_bytes`). |
 | `--max-batch-rows <ROWS>` | `200000` | Maximum rows per HTTP batch (`AppendStreamBuilder::max_batch_rows`). |
 | `--flush-interval <DURATION>` | `1s` | Maximum delay before dispatching a buffered batch, e.g. `500ms`, `1s`, `2s` (`AppendStreamBuilder::flush_interval`). |
-| `--test-mode <MODE>` | *(unset)* | Run API key permission test mode instead of bulk import: `readonly`, `writeonly`, or `all`. |
-| `--probe-table <NAME>` | `events_perm_probe` | Scratch table name used by DDL and catalog mutation probes in `--test-mode`. |
-| `--probe-view <NAME>` | `events_perm_probe_view` | Scratch view name used by catalog probes in `--test-mode`. |
-| `--pace-ms <MS>` | `0` | Optional delay in milliseconds between API probes in `--test-mode`. |
 | `--write-path <PATH>` | `both` | *(For `examples/basic_ingest.rs` only)* Write path to execute: `ingest`, `append`, or `both`. |
 
 ## Usage
@@ -82,54 +78,48 @@ export SCOPEDB_API_KEY="<your-api-key>"
 cargo run --example basic_ingest -- --write-path both
 ```
 
-### 3. API Key Permission Test Mode (`--test-mode`)
+### 3. API Key Permission Checks (`permissions`)
 
-Exercises queries and SDK-supported APIs (plus the `/v1/ingest`, `/v1/databases/.../rows`, and `/v1/databases` HTTP paths) under `readonly`, `writeonly`, or `all` mode, continues through failures, and prints every failed API with its HTTP status, error code, and message:
+Use `permissions` with an explicit `--mode`. The default transport uses the Rust
+SDK where supported. To send direct HTTP requests instead, use `--transport curl`:
+it sends plain, uncompressed JSON (NDJSON for row batches) and treats server-issued
+statement IDs as opaque, passing them back unchanged for lookup and cancellation.
+The only extra runtime dependency is the `curl` binary on `PATH`; no Bash script,
+`jq`, or `uuidgen` is needed. The curl transport requires HTTPS except for local
+loopback tests.
 
 ```bash
 export SCOPEDB_ENDPOINT="https://<your-workspace-endpoint>"
 export SCOPEDB_API_KEY="<your-api-key>"
 
-# Read-only queries, metadata statements, and catalog reads (+ dry-run preview checks)
-cargo run -- --test-mode readonly
-
-# Write-only table append/stream, /v1/ingest, INSERT, cancel, DDL, and catalog write/delete
-cargo run -- --test-mode writeonly
-
-# All readonly + writeonly + combined read+write checks
-cargo run -- --test-mode all --pace-ms 200
+cargo run -- permissions --mode readonly
+cargo run -- permissions --mode writeonly --transport sdk
+cargo run -- permissions --mode all --transport curl --pace-ms 200
 ```
 
-### 4. Direct HTTP Permission Checks (`test-permissions.sh`)
+| Argument | Default | Description |
+| :--- | :--- | :--- |
+| `--mode <MODE>` | **Required** | `readonly` runs queries, catalog reads, and catalog dry-run checks; `writeonly` runs ingestion, statement, and catalog write checks; `all` adds combined read/write checks to both groups. |
+| `--transport <TRANSPORT>` | `sdk` | Use `sdk` or `curl`. |
+| `--database <NAME>` | `scopedb` | Target database. |
+| `--schema <NAME>` | `public` | Target schema. |
+| `--table <NAME>` | `events` | Existing target table with the event columns shown below. |
+| `--probe-table <PREFIX>` | `events_perm_probe` | Prefix for the generated scratch table name. |
+| `--probe-view <PREFIX>` | `events_perm_probe_view` | Prefix for the generated scratch view name. |
+| `--pace-ms <MS>` | `0` | Delay between API probes in milliseconds. |
 
-Use this variant to test the server with `curl` rather than the Rust SDK. It sends
-uncompressed request bodies and passes the server's statement ID back unchanged
-when looking up or cancelling a statement. It requires Bash, `curl`, `jq`, and
-`uuidgen`, but no Rust build. Export the same `SCOPEDB_ENDPOINT` and
-`SCOPEDB_API_KEY` as above.
+**Use a test workspace.** `writeonly` and `all` write sample rows to the target
+table and create and delete scratch objects whose names have a per-run suffix.
+Sample rows carry the printed `var.run_id`. If a request times out or a run is
+interrupted, check the printed scratch names before retrying; earlier writes may
+have taken effect. `readonly` does not commit catalog changes. If the schema has
+no views, `readonly` skips reading a view; `all` reads its scratch view before
+deleting it.
 
-```bash
-./test-permissions.sh --test-mode readonly --pace-ms 200
-./test-permissions.sh --test-mode writeonly --pace-ms 200
-./test-permissions.sh --test-mode all --pace-ms 200
-```
-
-- The target table must already exist with the event columns below. Use
-  `--database`, `--schema`, and `--table` to override `scopedb.public.events`.
-- `readonly` runs queries and catalog reads, plus catalog `PUT` and `DELETE`
-  **only with `dry_run=true`**, so it does not commit catalog changes.
-- `writeonly` and `all` append sample rows to the target. They also create and
-  delete uniquely named scratch objects. `all` also tests a combined read and
-  insert, and commits a conditional reapply of the scratch table's unchanged
-  catalog definition. **Use a test workspace.** If a request times out or the
-  run is interrupted, check the printed scratch names before
-  retrying; earlier writes may have taken effect. A cancel request can arrive
-  after a statement has already finished.
-- The modes select probes; they do not set expected permissions for your key.
-  The script reports denied requests and other failures, keeps running the
-  remaining probes, and exits nonzero if any failed. A restricted key can
-  therefore fail some probes as intended. Compare its results with an
-  unrestricted key in the same test workspace.
+The modes select probes; they do not set expected permissions for your key. The
+command reports denied requests and other failures, continues with the remaining
+probes, and exits nonzero if any fail. A restricted key can therefore fail some
+probes as intended.
 
 ## What the Program Does
 
@@ -266,14 +256,9 @@ Once connected, execute any query file with `scope query -f`:
 
 ## Running Tests
 
-Run the end-to-end integration test suite (uses a local mock server, no external workspace credentials required):
+Run the integration suite against local mock servers with `curl` on `PATH`.
+The tests do not contact staging or require workspace credentials:
 
 ```bash
 cargo test
-```
-
-The shell script's HTTP integration tests use Python 3.9+ and a local mock server:
-
-```bash
-python3 -B -m unittest discover -s tests -p 'test_curl_permission_modes.py'
 ```
