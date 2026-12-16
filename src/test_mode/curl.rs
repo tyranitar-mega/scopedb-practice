@@ -23,7 +23,6 @@ use scopedb_client::reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use uuid::Uuid;
 
 use super::ProbeFailure;
 use super::bearer_header;
@@ -173,23 +172,12 @@ impl Curl {
         }
     }
 
-    pub(super) async fn submit(
-        &self,
-        sql: &str,
-        caller_id: Option<Uuid>,
-        bounded: bool,
-    ) -> Result<Statement, ProbeFailure> {
-        let mut body = json!({"statement": sql, "format": "json", "max_elapsed_seconds": 30});
-        if bounded {
-            body["max_estimated_seconds"] = json!(30);
-        }
-        if let Some(id) = caller_id {
-            body["statement_id"] = json!(id.to_string());
-        }
+    pub(super) async fn submit(&self, sql: &str) -> Result<Statement, ProbeFailure> {
+        let body = json!({"statement": sql, "format": "json", "timeout_seconds": 30});
         let response = self
             .request(
                 "POST",
-                &format!("{STATEMENTS}?format=json"),
+                STATEMENTS,
                 Some(("application/json", body.to_string())),
                 None,
             )

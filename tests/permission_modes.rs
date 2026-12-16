@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use scopedb_client::StatementEstimatedProgress;
 use scopedb_practice::ProbeScope;
+use scopedb_practice::access_policy::AccessPolicy;
 use scopedb_practice::{Config, TestMode, Transport, run_permission_tests};
 use serde_json::Value as JsonValue;
 use serde_json::json;
@@ -44,6 +45,7 @@ struct RecordedRequest {
     content_encoding: Option<String>,
     content_type: Option<String>,
     if_match: Option<String>,
+    authorization: Option<String>,
 }
 
 impl RecordedRequest {
@@ -117,6 +119,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
     let mut content_encoding = None;
     let mut content_type = None;
     let mut if_match = None;
+    let mut authorization = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let value = value.trim();
@@ -125,6 +128,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
                 "content-encoding" => content_encoding = Some(value.to_ascii_lowercase()),
                 "content-type" => content_type = Some(value.to_string()),
                 "if-match" => if_match = Some(value.to_string()),
+                "authorization" => authorization = Some(value.to_string()),
                 _ => {}
             }
         }
@@ -143,6 +147,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
         content_encoding,
         content_type,
         if_match,
+        authorization,
     })
 }
 
@@ -256,7 +261,16 @@ fn mock_response(req: &RecordedRequest, existing_views: bool) -> (u16, Option<St
     };
     let resource_name = path.rsplit('/').next().unwrap();
     match (req.method.as_str(), path) {
-        ("POST", STATEMENTS) => (200, None, finished_statement(id)),
+        ("POST", STATEMENTS) => {
+            if req
+                .statement()
+                .is_some_and(|sql| sql.contains("INSERT INTO"))
+            {
+                (202, None, statement_snapshot(id, "running"))
+            } else {
+                (200, None, finished_statement(id))
+            }
+        }
         ("GET", p) if p.starts_with("/v1/statements/") => (200, None, finished_statement(id)),
         ("POST", p) if p.starts_with("/v1/statements/") && p.ends_with("/cancel") => {
             (200, None, statement_snapshot(id, "cancelled"))
@@ -711,7 +725,6 @@ async fn curl_cli_polls_and_cancels_opaque_ids_and_continues_after_failures() {
         .filter(|(_, r)| r.is_statement_submission())
         .collect();
     for (_, request) in &submissions {
-        assert!(request.has_query("format=json"), "{request:?}");
         assert_eq!(request.content_type.as_deref(), Some("application/json"));
         assert_eq!(request.content_encoding, None);
         assert!(!request.statement().unwrap().is_empty());
@@ -800,4 +813,226 @@ async fn curl_cli_polls_and_cancels_opaque_ids_and_continues_after_failures() {
 
 fn opaque_statement_id(submission: usize) -> String {
     format!("00000000-0000-0000-0000-000000000011.mock-{submission}")
+}
+
+fn forbidden_statement(statement_id: &str) -> JsonValue {
+    let mut snapshot = statement_snapshot(statement_id, "failed");
+    snapshot["error"] = json!({
+        "code": "forbidden",
+        "message": "permission denied: missing data:read on table scopedb.system.tables"
+    });
+    snapshot
+}
+
+fn disabled_feature_statement(statement_id: &str, message: &str) -> JsonValue {
+    let mut snapshot = statement_snapshot(statement_id, "failed");
+    snapshot["error"] = json!({"code": "invalid", "message": message});
+    snapshot
+}
+
+fn statement_denied_by_readonly_policy(sql: &str) -> bool {
+    sql.starts_with("DESCRIBE TABLE ")
+        || (sql.starts_with("SHOW ") && !sql.starts_with("SHOW CREATE TABLE "))
+        || sql.contains("scopedb.system")
+}
+
+#[tokio::test]
+async fn readonly_with_policy_verifies_allowed_and_denied_operations() {
+    let (endpoint, server) = spawn_mock_server(|req| {
+        let id = "00000000-0000-0000-0000-000000000011";
+        if let Some(sql) = req.statement() {
+            if statement_denied_by_readonly_policy(&sql) {
+                return (200, None, forbidden_statement(id));
+            }
+            return mock_response(&req, true);
+        }
+        let path = req.path();
+        if path.starts_with("/v1/catalog") || path.starts_with("/v1/databases") {
+            return (
+                403,
+                None,
+                json!({"error": {"code": "forbidden", "message": "access denied"}}),
+            );
+        }
+        mock_response(&req, true)
+    })
+    .await;
+    let mut config = Config::from_credentials_and_iter(
+        endpoint,
+        "restricted-key".to_string(),
+        std::iter::empty::<&str>(),
+    )
+    .unwrap();
+    config.policy = Some(
+        AccessPolicy::from_json_str(
+            r#"{"rules":[{"effect":"allow","actions":["data:read"],"resources":[{"type":"table","database":"scopedb","schema":"public","name":"events"}]}]}"#,
+        )
+        .unwrap(),
+    );
+
+    let report = run_permission_tests(&config, TestMode::Readonly, Transport::Sdk)
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(report.failed_count(), 0, "{report:#?}");
+    assert_eq!(report.skipped_count(), 0, "{report:#?}");
+    assert_eq!(report.passed_count(), 24, "{report:#?}");
+    assert!(report.results.iter().any(|result| {
+        result.required_permission == "data:read on table scopedb.public.events"
+    }));
+    assert!(report.results.iter().any(|result| {
+        result
+            .required_permission
+            .contains("catalog:read on catalog")
+    }));
+    assert!(report.results.iter().any(|result| {
+        result
+            .required_permission
+            .contains("requires legacy statements")
+    }));
+}
+
+#[tokio::test]
+async fn policy_denial_with_unexpected_success_is_reported_as_failure() {
+    let (endpoint, _requests, server) = spawn_catalog_mock(true).await;
+    let mut config = Config::from_credentials_and_iter(
+        endpoint,
+        "restricted-key".to_string(),
+        std::iter::empty::<&str>(),
+    )
+    .unwrap();
+    config.policy = Some(AccessPolicy::from_json_str(r#"{"rules":[]}"#).unwrap());
+
+    let report = run_permission_tests(&config, TestMode::Readonly, Transport::Sdk)
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(report.skipped_count(), 0, "{report:#?}");
+    assert!(report.failed_count() >= 15, "{report:#?}");
+    assert!(report.failed().all(|item| {
+        item.failure
+            .as_ref()
+            .unwrap()
+            .summary
+            .contains("operation succeeded but the provided policy denies")
+    }));
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|item| item.name == "table-free query (SELECT 1)" && item.passed())
+    );
+}
+
+#[tokio::test]
+async fn disabled_legacy_statements_and_system_views_are_skipped() {
+    let (endpoint, server) = spawn_mock_server(|req| {
+        let id = "00000000-0000-0000-0000-000000000011";
+        if let Some(sql) = req.statement() {
+            if sql.contains("scopedb.system") {
+                return (
+                    200,
+                    None,
+                    disabled_feature_statement(
+                        id,
+                        "system views are disabled; use the ScopeDB CLI or SDKs",
+                    ),
+                );
+            }
+            if sql.starts_with("SHOW ") || sql.starts_with("DESCRIBE TABLE ") {
+                return (
+                    200,
+                    None,
+                    disabled_feature_statement(
+                        id,
+                        "legacy statements are disabled; use the ScopeDB CLI or SDKs for catalog operations",
+                    ),
+                );
+            }
+        }
+        mock_response(&req, true)
+    })
+    .await;
+    let config = Config::from_credentials_and_iter(
+        endpoint,
+        "test-key".to_string(),
+        std::iter::empty::<&str>(),
+    )
+    .unwrap();
+
+    let report = run_permission_tests(&config, TestMode::Readonly, Transport::Sdk)
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(report.failed_count(), 0, "{report:#?}");
+    assert_eq!(report.skipped_count(), 8, "{report:#?}");
+    assert_eq!(report.passed_count(), 16, "{report:#?}");
+}
+
+#[tokio::test]
+async fn other_key_cannot_read_or_cancel_own_statement() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (endpoint, server) = spawn_mock_server({
+        let requests = Arc::clone(&requests);
+        move |req| {
+            let response = if req.authorization.as_deref() == Some("Bearer other-key") {
+                (
+                    404,
+                    None,
+                    json!({"error": {"code": "not_found", "message": "statement not found"}}),
+                )
+            } else {
+                mock_response(&req, true)
+            };
+            requests.lock().unwrap().push(req);
+            response
+        }
+    })
+    .await;
+    let mut config = Config::from_credentials_and_iter(
+        endpoint,
+        "own-key".to_string(),
+        std::iter::empty::<&str>(),
+    )
+    .unwrap();
+    config.other_api_key = Some("other-key".to_string());
+
+    let report = run_permission_tests(&config, TestMode::Readonly, Transport::Sdk)
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(report.failed_count(), 0, "{report:#?}");
+    assert_eq!(report.skipped_count(), 0, "{report:#?}");
+    for name in [
+        "statement lookup from another key is hidden",
+        "statement cancel from another key is hidden",
+    ] {
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|item| item.name == name && item.passed()),
+            "{report:#?}"
+        );
+    }
+    let requests = requests.lock().unwrap();
+    let other_requests: Vec<_> = requests
+        .iter()
+        .filter(|req| req.authorization.as_deref() == Some("Bearer other-key"))
+        .collect();
+    assert_eq!(other_requests.len(), 2, "{other_requests:#?}");
+    assert!(
+        other_requests
+            .iter()
+            .any(|req| req.method == "GET" && req.path().starts_with("/v1/statements/"))
+    );
+    assert!(
+        other_requests
+            .iter()
+            .any(|req| req.method == "POST" && req.path().ends_with("/cancel"))
+    );
 }

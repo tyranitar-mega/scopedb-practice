@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use self::backend::{BackendContext, CatalogResource, CatalogSnapshot, StatementAction};
 use crate::Config;
+use crate::access_policy::{AccessPolicy, Action, Expectation, Requirement, Resource};
 
 const STATEMENT_CONCURRENCY: usize = 12;
 
@@ -156,7 +157,7 @@ enum ProbeEntry {
 struct StatementSpec {
     name: &'static str,
     api: &'static str,
-    permission: &'static str,
+    requirement: Requirement,
     sql: String,
     action: StatementAction,
 }
@@ -166,6 +167,7 @@ struct PacedRecorder<'a> {
     results: Vec<ProbeResult>,
     skipped: usize,
     key: &'a str,
+    policy: Option<&'a AccessPolicy>,
 }
 
 impl PacedRecorder<'_> {
@@ -178,13 +180,23 @@ impl PacedRecorder<'_> {
     async fn run<T>(
         &mut self,
         scope: ProbeScope,
-        name: &str,
+        name: &'static str,
         api: &str,
-        permission: &str,
+        requirement: Requirement,
         future: impl Future<Output = Result<T, ProbeFailure>>,
     ) -> Option<T> {
         self.pace_before_next().await;
-        let (entry, value) = run_probe(self.key, scope, name, api, permission, future).await;
+        let expectation = requirement.expectation(self.policy);
+        let (entry, value) = run_probe(
+            self.key,
+            scope,
+            name,
+            api,
+            &requirement,
+            expectation,
+            future,
+        )
+        .await;
         self.record(entry);
         value
     }
@@ -192,13 +204,23 @@ impl PacedRecorder<'_> {
     async fn run_statement(
         &mut self,
         scope: ProbeScope,
-        name: &str,
+        name: &'static str,
         api: &str,
-        permission: &str,
+        requirement: Requirement,
         future: impl Future<Output = Result<Option<&'static str>, ProbeFailure>>,
     ) -> bool {
         self.pace_before_next().await;
-        let (entry, ok) = run_statement_probe(self.key, scope, name, api, permission, future).await;
+        let expectation = requirement.expectation(self.policy);
+        let (entry, ok) = run_statement_probe(
+            self.key,
+            scope,
+            name,
+            api,
+            &requirement,
+            expectation,
+            future,
+        )
+        .await;
         self.record(entry);
         ok
     }
@@ -258,66 +280,210 @@ fn redact_failure(key: &str, failure: &mut ProbeFailure) {
     }
 }
 
-async fn run_probe<T>(
-    key: &str,
+fn pass_entry(
     scope: ProbeScope,
-    name: &str,
+    name: &'static str,
     api: &str,
-    permission: &str,
-    future: impl Future<Output = Result<T, ProbeFailure>>,
-) -> (ProbeEntry, Option<T>) {
-    let (value, failure) = match future.await {
-        Ok(value) => (Some(value), None),
-        Err(mut failure) => {
-            redact_failure(key, &mut failure);
-            (None, Some(failure))
-        }
-    };
-    let entry = ProbeEntry::Result {
+    requirement: &Requirement,
+    note: Option<&'static str>,
+) -> ProbeEntry {
+    ProbeEntry::Result {
         result: ProbeResult {
             scope,
             name: name.to_owned(),
             api: api.to_owned(),
-            required_permission: permission.to_owned(),
-            failure,
+            required_permission: requirement.description(),
+            failure: None,
         },
-        note: None,
+        note,
+    }
+}
+
+fn fail_entry(
+    scope: ProbeScope,
+    name: &'static str,
+    api: &str,
+    requirement: &Requirement,
+    failure: ProbeFailure,
+    note: Option<&'static str>,
+) -> ProbeEntry {
+    ProbeEntry::Result {
+        result: ProbeResult {
+            scope,
+            name: name.to_owned(),
+            api: api.to_owned(),
+            required_permission: requirement.description(),
+            failure: Some(failure),
+        },
+        note,
+    }
+}
+
+fn is_forbidden(failure: &ProbeFailure) -> bool {
+    failure.error_code.as_deref() == Some("forbidden") || failure.http_status == Some(403)
+}
+
+fn is_feature_disabled(failure: &ProbeFailure) -> bool {
+    let disabled = |text: &str| {
+        text.contains("legacy statements are disabled")
+            || text.contains("system views are disabled")
     };
-    (entry, value)
+    disabled(&failure.summary) || disabled(&failure.detail)
+}
+
+async fn run_probe<T>(
+    key: &str,
+    scope: ProbeScope,
+    name: &'static str,
+    api: &str,
+    requirement: &Requirement,
+    expectation: Expectation,
+    future: impl Future<Output = Result<T, ProbeFailure>>,
+) -> (ProbeEntry, Option<T>) {
+    match future.await {
+        Ok(value) => match expectation {
+            Expectation::Deny => {
+                let denied = requirement
+                    .checks()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                (
+                    fail_entry(
+                        scope,
+                        name,
+                        api,
+                        requirement,
+                        ProbeFailure::local(format!(
+                            "operation succeeded but the provided policy denies {denied}"
+                        )),
+                        None,
+                    ),
+                    Some(value),
+                )
+            }
+            _ => (pass_entry(scope, name, api, requirement, None), Some(value)),
+        },
+        Err(mut failure) => {
+            redact_failure(key, &mut failure);
+            if is_feature_disabled(&failure) {
+                return (
+                    ProbeEntry::Skipped {
+                        scope,
+                        name,
+                        reason: "server has legacy statements or system views disabled",
+                    },
+                    None,
+                );
+            }
+            if expectation == Expectation::Deny && is_forbidden(&failure) {
+                return (
+                    pass_entry(
+                        scope,
+                        name,
+                        api,
+                        requirement,
+                        Some("denied by the provided policy as expected"),
+                    ),
+                    None,
+                );
+            }
+            (
+                fail_entry(scope, name, api, requirement, failure, None),
+                None,
+            )
+        }
+    }
 }
 
 async fn run_statement_probe(
     key: &str,
     scope: ProbeScope,
-    name: &str,
+    name: &'static str,
     api: &str,
-    permission: &str,
+    requirement: &Requirement,
+    expectation: Expectation,
     future: impl Future<Output = Result<Option<&'static str>, ProbeFailure>>,
 ) -> (ProbeEntry, bool) {
-    let (note, failure, ok) = match future.await {
-        Ok(note) => (note, None, true),
+    match future.await {
+        Ok(note) => match expectation {
+            Expectation::Deny => {
+                let denied = requirement
+                    .checks()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                (
+                    fail_entry(
+                        scope,
+                        name,
+                        api,
+                        requirement,
+                        ProbeFailure::local(format!(
+                            "operation succeeded but the provided policy denies {denied}"
+                        )),
+                        note,
+                    ),
+                    true,
+                )
+            }
+            _ => (pass_entry(scope, name, api, requirement, note), true),
+        },
         Err(mut failure) => {
             redact_failure(key, &mut failure);
-            (None, Some(failure), false)
+            if is_feature_disabled(&failure) {
+                return (
+                    ProbeEntry::Skipped {
+                        scope,
+                        name,
+                        reason: "server has legacy statements or system views disabled",
+                    },
+                    false,
+                );
+            }
+            if expectation == Expectation::Deny && is_forbidden(&failure) {
+                return (
+                    pass_entry(
+                        scope,
+                        name,
+                        api,
+                        requirement,
+                        Some("denied by the provided policy as expected"),
+                    ),
+                    false,
+                );
+            }
+            (
+                fail_entry(scope, name, api, requirement, failure, None),
+                false,
+            )
         }
-    };
-    let entry = ProbeEntry::Result {
-        result: ProbeResult {
-            scope,
-            name: name.to_owned(),
-            api: api.to_owned(),
-            required_permission: permission.to_owned(),
-            failure,
-        },
-        note,
-    };
-    (entry, ok)
+    }
+}
+
+fn system_table(name: &str) -> Resource {
+    Resource::table("scopedb", "system", name)
+}
+
+fn expect_not_found(result: Result<(), ProbeFailure>) -> Result<(), ProbeFailure> {
+    match result {
+        Err(failure) if failure.http_status == Some(404) => Ok(()),
+        Err(failure) => Err(ProbeFailure {
+            summary: format!("expected HTTP 404, got {}", failure.summary),
+            ..failure
+        }),
+        Ok(()) => Err(ProbeFailure::local(
+            "expected HTTP 404, got a successful response",
+        )),
+    }
 }
 
 struct ProbeContext<'a> {
     config: &'a Config,
     backend: BackendContext<'a>,
-    run_id: Uuid,
+    other_backend: Option<BackendContext<'a>>,
     run_id_str: String,
     timestamp: String,
     target: String,
@@ -333,28 +499,54 @@ impl ProbeContext<'_> {
         quote_identifier(&self.config.database, &self.config.schema, name)
     }
 
+    fn target_resource(&self) -> Resource {
+        self.table_resource(&self.config.table)
+    }
+
+    fn table_resource(&self, name: &str) -> Resource {
+        Resource::table(&self.config.database, &self.config.schema, name)
+    }
+
+    fn database_resource(&self) -> Resource {
+        Resource::database(&self.config.database)
+    }
+
+    fn schema_resource(&self) -> Resource {
+        Resource::schema(&self.config.database, &self.config.schema)
+    }
+
+    fn scratch_table_resource(&self) -> Resource {
+        self.table_resource(&self.scratch_table)
+    }
+
+    fn scratch_view_resource(&self) -> Resource {
+        self.table_resource(&self.scratch_view)
+    }
+
     fn readonly_statement_specs(&self) -> Vec<StatementSpec> {
         use StatementAction::Finish;
         let t = &self.target;
+        let read_target = || Requirement::new([(Action::DataRead, self.target_resource())]);
+        let legacy_and_system = "requires legacy statements and system views enabled";
         vec![
             StatementSpec {
                 name: "table-free query (SELECT 1)",
                 api: "POST /v1/statements",
-                permission: "Statements: read + any Tables: read",
+                requirement: Requirement::default(),
                 sql: "SELECT 1 AS ready".into(),
                 action: Finish,
             },
             StatementSpec {
                 name: "query target table (SELECT)",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(target): read",
+                requirement: read_target(),
                 sql: format!("FROM {t} SELECT time, service, name, message, var LIMIT 5"),
                 action: Finish,
             },
             StatementSpec {
                 name: "aggregate target table",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(target): read",
+                requirement: read_target(),
                 sql: format!(
                     "FROM {t} GROUP BY service, name AGGREGATE count() AS events ORDER BY events DESC LIMIT 5"
                 ),
@@ -363,7 +555,7 @@ impl ProbeContext<'_> {
             StatementSpec {
                 name: "join target table with VALUES",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(target): read",
+                requirement: read_target(),
                 sql: format!(
                     "FROM {t} AS e JOIN (VALUES ('checkout', 'payments') SELECT $0 AS name, $1 AS team) AS s ON e.service = s.name GROUP BY s.team, e.name AGGREGATE count() AS events LIMIT 5"
                 ),
@@ -372,77 +564,83 @@ impl ProbeContext<'_> {
             StatementSpec {
                 name: "explain query",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(target): read",
+                requirement: read_target(),
                 sql: format!("EXPLAIN FROM {t} SELECT time, service LIMIT 1"),
                 action: Finish,
             },
             StatementSpec {
                 name: "statement submit and lookup",
                 api: "POST /v1/statements → GET /v1/statements/{id}",
-                permission: "Statements: read + Tables(target): read + same owning key",
+                requirement: read_target()
+                    .with_note("same key for lookup (statement ownership)"),
                 sql: format!("FROM {t} SELECT time, service LIMIT 1"),
                 action: StatementAction::Lookup,
             },
             StatementSpec {
-                name: "statement with caller statement_id",
-                api: "POST /v1/statements",
-                permission: "Unrestricted key only (restricted keys get 400)",
-                sql: "SELECT 1 AS ready".into(),
-                action: StatementAction::CallerId(self.run_id),
-            },
-            StatementSpec {
                 name: "SHOW DATABASES",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(scopedb.system.databases): read",
+                requirement: Requirement::new([(Action::DataRead, system_table("databases"))])
+                    .with_note(legacy_and_system),
                 sql: "SHOW DATABASES".into(),
                 action: Finish,
             },
             StatementSpec {
                 name: "SHOW SCHEMAS",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(scopedb.system.schemas): read",
+                requirement: Requirement::new([(Action::DataRead, system_table("schemas"))])
+                    .with_note(legacy_and_system),
                 sql: "SHOW SCHEMAS".into(),
                 action: Finish,
             },
             StatementSpec {
                 name: "SHOW TABLES",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(scopedb.system.tables,views): read",
+                requirement: Requirement::new([
+                    (Action::DataRead, system_table("tables")),
+                    (Action::DataRead, system_table("views")),
+                ])
+                .with_note(legacy_and_system),
                 sql: "SHOW TABLES".into(),
                 action: Finish,
             },
             StatementSpec {
                 name: "SHOW VIEWS",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(scopedb.system.views): read",
+                requirement: Requirement::new([(Action::DataRead, system_table("views"))])
+                    .with_note(legacy_and_system),
                 sql: "SHOW VIEWS".into(),
                 action: Finish,
             },
             StatementSpec {
                 name: "SHOW JOBS",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(scopedb.system.jobs): read",
+                requirement: Requirement::new([(Action::DataRead, system_table("jobs"))])
+                    .with_note(legacy_and_system),
                 sql: "SHOW JOBS".into(),
                 action: Finish,
             },
             StatementSpec {
                 name: "SHOW CREATE TABLE target",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(target): read",
+                requirement: Requirement::note(
+                    "requires legacy statements enabled (outside access-policy scope)",
+                ),
                 sql: format!("SHOW CREATE TABLE {t}"),
                 action: Finish,
             },
             StatementSpec {
                 name: "DESCRIBE TABLE target",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(target, scopedb.system.columns): read",
+                requirement: Requirement::new([(Action::DataRead, system_table("columns"))])
+                    .with_note(legacy_and_system),
                 sql: format!("DESCRIBE TABLE {t}"),
                 action: Finish,
             },
             StatementSpec {
                 name: "query system.tables",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(scopedb.system.tables): read",
+                requirement: Requirement::new([(Action::DataRead, system_table("tables"))])
+                    .with_note("requires system views enabled"),
                 sql: "FROM scopedb.system.tables SELECT database_name, schema_name, table_name LIMIT 5"
                     .into(),
                 action: Finish,
@@ -530,12 +728,14 @@ impl ProbeContext<'_> {
         sem: &Semaphore,
     ) -> (ProbeEntry, bool) {
         let _permit = sem.acquire().await.expect("semaphore open");
+        let expectation = spec.requirement.expectation(self.config.policy.as_ref());
         run_statement_probe(
             &self.config.api_key,
             scope,
             spec.name,
             spec.api,
-            spec.permission,
+            &spec.requirement,
+            expectation,
             self.backend.statement(&spec.sql, spec.action),
         )
         .await
@@ -544,12 +744,22 @@ impl ProbeContext<'_> {
     async fn probe_simple<T>(
         &self,
         scope: ProbeScope,
-        name: &str,
+        name: &'static str,
         api: &str,
-        permission: &str,
+        requirement: Requirement,
         future: impl Future<Output = Result<T, ProbeFailure>>,
     ) -> (ProbeEntry, Option<T>) {
-        run_probe(&self.config.api_key, scope, name, api, permission, future).await
+        let expectation = requirement.expectation(self.config.policy.as_ref());
+        run_probe(
+            &self.config.api_key,
+            scope,
+            name,
+            api,
+            &requirement,
+            expectation,
+            future,
+        )
+        .await
     }
 
     async fn probe_schema_get(&self) -> (ProbeEntry, Option<CatalogSnapshot>) {
@@ -557,7 +767,7 @@ impl ProbeContext<'_> {
             ProbeScope::Readonly,
             "catalog schema get",
             "GET /v1/catalog/databases/{db}/schemas/{schema}",
-            "Catalog: read",
+            Requirement::new([(Action::CatalogRead, self.schema_resource())]),
             self.backend.catalog_get(CatalogResource::Schema),
         )
         .await
@@ -568,7 +778,7 @@ impl ProbeContext<'_> {
             scope,
             "catalog view get",
             "GET /v1/catalog/.../views/{view}",
-            "Catalog: read",
+            Requirement::new([(Action::CatalogRead, self.table_resource(view))]),
             self.backend.catalog_get(CatalogResource::View(view)),
         )
         .await
@@ -586,7 +796,7 @@ impl ProbeContext<'_> {
             ProbeScope::Readonly,
             "catalog root get",
             "GET /v1/catalog",
-            "Catalog: read",
+            Requirement::new([(Action::CatalogRead, Resource::Catalog)]),
             self.backend.catalog_get(CatalogResource::Root),
         )
         .await
@@ -598,7 +808,7 @@ impl ProbeContext<'_> {
             ProbeScope::Readonly,
             "catalog database get",
             "GET /v1/catalog/databases/{db}",
-            "Catalog: read",
+            Requirement::new([(Action::CatalogRead, self.database_resource())]),
             self.backend.catalog_get(CatalogResource::Database),
         )
         .await
@@ -611,7 +821,11 @@ impl ProbeContext<'_> {
             ProbeScope::Readonly,
             "catalog target table delete dry-run preview",
             "DELETE /v1/catalog/.../tables/{table}?dry_run=true",
-            "Catalog: write",
+            Requirement::new([
+                (Action::CatalogRead, self.target_resource()),
+                (Action::CatalogWrite, self.target_resource()),
+                (Action::CatalogDelete, self.target_resource()),
+            ]),
             self.backend.catalog_delete(
                 table,
                 CatalogOptions {
@@ -636,7 +850,7 @@ impl ProbeContext<'_> {
                 ProbeScope::Readonly,
                 "legacy list databases",
                 "GET /v1/databases",
-                "Catalog: read",
+                Requirement::new([(Action::CatalogRead, Resource::Catalog)]),
                 self.backend.raw_request("GET", p1, None),
             )
             .await
@@ -646,7 +860,8 @@ impl ProbeContext<'_> {
                 ProbeScope::Readonly,
                 "legacy list schemas",
                 &format!("GET /{p2}"),
-                "Catalog: read",
+                Requirement::new([(Action::CatalogRead, self.database_resource())])
+                    .with_note("also needs catalog:read on schema scopedb.system"),
                 self.backend.raw_request("GET", &p2, None),
             )
             .await
@@ -656,7 +871,7 @@ impl ProbeContext<'_> {
                 ProbeScope::Readonly,
                 "legacy list tables",
                 &format!("GET /{p3}"),
-                "Catalog: read",
+                Requirement::new([(Action::CatalogRead, self.schema_resource())]),
                 self.backend.raw_request("GET", &p3, None),
             )
             .await
@@ -672,7 +887,10 @@ impl ProbeContext<'_> {
                 ProbeScope::Writeonly,
                 "catalog create probe table",
                 "PUT /v1/catalog/.../tables/{table}",
-                "Catalog: write",
+                Requirement::new([
+                    (Action::CatalogRead, self.scratch_table_resource()),
+                    (Action::CatalogWrite, self.scratch_table_resource()),
+                ]),
                 self.backend
                     .catalog_apply(table, &definition, CatalogOptions::default()),
             )
@@ -710,7 +928,10 @@ impl ProbeContext<'_> {
                     ReadWrite,
                     "catalog read-then-apply ETag roundtrip",
                     "GET → PUT (dry run) → PUT /v1/catalog/.../tables/{table}",
-                    "Catalog: read + Catalog: write",
+                    Requirement::new([
+                        (Action::CatalogRead, self.scratch_table_resource()),
+                        (Action::CatalogWrite, self.scratch_table_resource()),
+                    ]),
                     self.run_etag_roundtrip(table),
                 )
                 .await;
@@ -735,7 +956,7 @@ impl ProbeContext<'_> {
                 &snapshot.definition,
                 CatalogOptions {
                     dry_run: true,
-                    if_match: Some(etag),
+                    expected_version: Some(etag),
                     ..Default::default()
                 },
             )
@@ -746,11 +967,82 @@ impl ProbeContext<'_> {
                 table,
                 &snapshot.definition,
                 CatalogOptions {
-                    if_match: Some(preview_etag),
+                    expected_version: Some(preview_etag),
                     ..Default::default()
                 },
             )
             .await
+    }
+
+    async fn probe_other_key_lookup(&self) -> ProbeEntry {
+        let Some(other) = self.other_backend.as_ref() else {
+            return ProbeEntry::Skipped {
+                scope: ProbeScope::Readonly,
+                name: "statement lookup from another key is hidden",
+                reason: "SCOPEDB_OTHER_API_KEY is not set",
+            };
+        };
+        let requirement = Requirement::note(
+            "statement ownership is built in by key (principal); another key receives 404",
+        );
+        self.probe_simple(
+            ProbeScope::Readonly,
+            "statement lookup from another key is hidden",
+            "POST /v1/statements → GET /v1/statements/{id}",
+            requirement,
+            async {
+                let id = self
+                    .backend
+                    .submit_statement_id("SELECT 1 AS ready")
+                    .await?;
+                let path = format!("v1/statements/{}", encode_segment(&id));
+                expect_not_found(other.raw_request("GET", &path, None).await)?;
+                self.backend.raw_request("GET", &path, None).await?;
+                Ok(())
+            },
+        )
+        .await
+        .0
+    }
+
+    async fn probe_other_key_cancel(&self) -> ProbeEntry {
+        let Some(other) = self.other_backend.as_ref() else {
+            return ProbeEntry::Skipped {
+                scope: ProbeScope::Readonly,
+                name: "statement cancel from another key is hidden",
+                reason: "SCOPEDB_OTHER_API_KEY is not set",
+            };
+        };
+        let requirement = Requirement::note(
+            "statement ownership is built in by key (principal); another key receives 404",
+        );
+        self.probe_simple(
+            ProbeScope::Readonly,
+            "statement cancel from another key is hidden",
+            "POST /v1/statements → POST /v1/statements/{id}/cancel",
+            requirement,
+            async {
+                let id = self
+                    .backend
+                    .submit_statement_id("SELECT 1 AS ready")
+                    .await?;
+                let path = format!("v1/statements/{}/cancel", encode_segment(&id));
+                expect_not_found(other.raw_request("POST", &path, None).await)?;
+                self.backend.raw_request("POST", &path, None).await?;
+                Ok(())
+            },
+        )
+        .await
+        .0
+    }
+
+    async fn run_ownership_checks(&self) -> Vec<ProbeEntry> {
+        if self.other_backend.is_none() {
+            return Vec::new();
+        }
+        let lookup = self.probe_other_key_lookup().await;
+        let cancel = self.probe_other_key_cancel().await;
+        vec![lookup, cancel]
     }
 
     async fn run_readonly_statements(&self, sem: &Semaphore) -> Vec<ProbeEntry> {
@@ -791,7 +1083,7 @@ impl ProbeContext<'_> {
                     Write,
                     "table append single row",
                     "POST /v1/catalog/.../tables/{table}/ingest",
-                    "Tables(target): write",
+                    Requirement::new([(Action::DataWrite, self.target_resource())]),
                     self.backend.append(&[self.event("append")], false),
                 )
                 .await
@@ -801,7 +1093,10 @@ impl ProbeContext<'_> {
                 let spec = StatementSpec {
                     name: "ScopeQL read and insert a probe row",
                     api: "POST /v1/statements",
-                    permission: "Statements: read + Tables(target): read+write",
+                    requirement: Requirement::new([
+                        (Action::DataRead, self.target_resource()),
+                        (Action::DataWrite, self.target_resource()),
+                    ]),
                     sql: read_insert_sql,
                     action: Finish,
                 };
@@ -818,7 +1113,7 @@ impl ProbeContext<'_> {
                 Write,
                 "table append two rows",
                 "POST /v1/catalog/.../tables/{table}/ingest",
-                "Tables(target): write",
+                Requirement::new([(Action::DataWrite, self.target_resource())]),
                 self.backend
                     .append(&[self.event("batch-1"), self.event("batch-2")], true),
             )
@@ -832,7 +1127,7 @@ impl ProbeContext<'_> {
                 Write,
                 "legacy append rows",
                 &legacy_api,
-                "Tables(target): write",
+                Requirement::new([(Action::DataWrite, self.target_resource())]),
                 self.backend.raw_request(
                     "POST",
                     &legacy,
@@ -849,7 +1144,7 @@ impl ProbeContext<'_> {
                 Write,
                 "transform ingest",
                 "POST /v1/ingest",
-                "Unrestricted key only (proxy denies /v1/ingest for restricted keys)",
+                Requirement::new([(Action::DataWrite, self.target_resource())]),
                 self.backend.raw_request(
                     "POST",
                     "v1/ingest",
@@ -864,7 +1159,7 @@ impl ProbeContext<'_> {
             let spec = StatementSpec {
                 name: "ScopeQL INSERT without table read",
                 api: "POST /v1/statements",
-                permission: "Statements: read + Tables(target): write",
+                requirement: Requirement::new([(Action::DataWrite, self.target_resource())]),
                 sql: insert_sql,
                 action: Finish,
             };
@@ -875,7 +1170,8 @@ impl ProbeContext<'_> {
             let spec = StatementSpec {
                 name: "submit and cancel write statement",
                 api: "POST /v1/statements → POST /v1/statements/{id}/cancel",
-                permission: "Statements: read+write + Tables(target): write + same owning key",
+                requirement: Requirement::new([(Action::DataWrite, self.target_resource())])
+                    .with_note("same key for cancel (statement ownership)"),
                 sql: cancel_sql,
                 action: StatementAction::Cancel,
             };
@@ -920,11 +1216,13 @@ impl ProbeContext<'_> {
         use ProbeScope::Writeonly as Write;
         use StatementAction::Finish;
         let ddl = self.identifier(&format!("{}_ddl", self.scratch_table));
-        let ddl_permission = "Unrestricted key only (restricted keys reject DDL)";
+        let ddl_requirement = || {
+            Requirement::note("requires legacy statements enabled (outside access-policy scope)")
+        };
         let create_spec = StatementSpec {
             name: "DDL CREATE TABLE probe table",
             api: "POST /v1/statements",
-            permission: ddl_permission,
+            requirement: ddl_requirement(),
             sql: format!("CREATE TABLE {ddl} (id int, note string)"),
             action: Finish,
         };
@@ -933,7 +1231,7 @@ impl ProbeContext<'_> {
             let drop_spec = StatementSpec {
                 name: "DDL DROP TABLE probe table",
                 api: "POST /v1/statements",
-                permission: ddl_permission,
+                requirement: ddl_requirement(),
                 sql: format!("DROP TABLE {ddl}"),
                 action: Finish,
             };
@@ -954,7 +1252,7 @@ impl ProbeContext<'_> {
             ProbeScope::Readonly,
             "catalog table get",
             "GET /v1/catalog/.../tables/{table}",
-            "Catalog: read",
+            Requirement::new([(Action::CatalogRead, self.target_resource())]),
             self.backend.catalog_get(table),
         )
         .await
@@ -973,13 +1271,16 @@ impl ProbeContext<'_> {
             ProbeScope::Readonly,
             "catalog table apply dry-run preview",
             "PUT /v1/catalog/.../tables/{table}?dry_run=true",
-            "Catalog: write",
+            Requirement::new([
+                (Action::CatalogRead, self.target_resource()),
+                (Action::CatalogWrite, self.target_resource()),
+            ]),
             self.backend.catalog_apply(
                 table,
                 &definition,
                 CatalogOptions {
                     dry_run: true,
-                    if_match,
+                    expected_version: if_match,
                     ..Default::default()
                 },
             ),
@@ -1003,7 +1304,11 @@ impl ProbeContext<'_> {
                 Write,
                 "catalog create probe view",
                 "PUT /v1/catalog/.../views/{view}",
-                "Catalog: write",
+                Requirement::new([
+                    (Action::CatalogRead, self.scratch_view_resource()),
+                    (Action::CatalogWrite, self.scratch_view_resource()),
+                    (Action::DataRead, self.scratch_table_resource()),
+                ]),
                 self.backend
                     .catalog_apply(view, &view_definition, CatalogOptions::default()),
             )
@@ -1018,7 +1323,11 @@ impl ProbeContext<'_> {
                     Write,
                     "catalog delete probe view",
                     "DELETE /v1/catalog/.../views/{view}",
-                    "Catalog: write",
+                    Requirement::new([
+                        (Action::CatalogRead, self.scratch_view_resource()),
+                        (Action::CatalogWrite, self.scratch_view_resource()),
+                        (Action::CatalogDelete, self.scratch_view_resource()),
+                    ]),
                     self.backend.catalog_delete(view, delete_options.clone()),
                 )
                 .await
@@ -1043,7 +1352,11 @@ impl ProbeContext<'_> {
                 Write,
                 "catalog delete probe table",
                 "DELETE /v1/catalog/.../tables/{table}",
-                "Catalog: write",
+                Requirement::new([
+                    (Action::CatalogRead, self.scratch_table_resource()),
+                    (Action::CatalogWrite, self.scratch_table_resource()),
+                    (Action::CatalogDelete, self.scratch_table_resource()),
+                ]),
                 self.backend.catalog_delete(table, delete_options),
             )
             .await
@@ -1133,7 +1446,10 @@ impl ProbeContext<'_> {
                                     ProbeScope::ReadWrite,
                                     "catalog read-then-apply ETag roundtrip",
                                     "GET → PUT (dry run) → PUT /v1/catalog/.../tables/{table}",
-                                    "Catalog: read + Catalog: write",
+                                    Requirement::new([
+                                        (Action::CatalogRead, self.scratch_table_resource()),
+                                        (Action::CatalogWrite, self.scratch_table_resource()),
+                                    ]),
                                     self.run_etag_roundtrip(table),
                                 )
                                 .await
@@ -1153,7 +1469,7 @@ impl ProbeContext<'_> {
                                 ProbeScope::Readonly,
                                 "legacy list databases",
                                 "GET /v1/databases",
-                                "Catalog: read",
+                                Requirement::new([(Action::CatalogRead, Resource::Catalog)]),
                                 self.backend.raw_request("GET", "v1/databases", None),
                             )
                             .await
@@ -1203,7 +1519,8 @@ impl ProbeContext<'_> {
                                 ProbeScope::Readonly,
                                 "legacy list schemas",
                                 &format!("GET /{p2}"),
-                                "Catalog: read",
+                                Requirement::new([(Action::CatalogRead, self.database_resource())])
+                                    .with_note("also needs catalog:read on schema scopedb.system"),
                                 self.backend.raw_request("GET", &p2, None),
                             )
                             .await
@@ -1213,7 +1530,7 @@ impl ProbeContext<'_> {
                                 ProbeScope::Readonly,
                                 "legacy list tables",
                                 &format!("GET /{p3}"),
-                                "Catalog: read",
+                                Requirement::new([(Action::CatalogRead, self.schema_resource())]),
                                 self.backend.raw_request("GET", &p3, None),
                             )
                             .await
@@ -1296,7 +1613,7 @@ impl ProbeContext<'_> {
                 Read,
                 spec.name,
                 spec.api,
-                spec.permission,
+                spec.requirement,
                 self.backend.statement(&spec.sql, spec.action),
             )
             .await;
@@ -1306,7 +1623,7 @@ impl ProbeContext<'_> {
             Read,
             "catalog root get",
             "GET /v1/catalog",
-            "Catalog: read",
+            Requirement::new([(Action::CatalogRead, Resource::Catalog)]),
             self.backend.catalog_get(CatalogResource::Root),
         )
         .await;
@@ -1314,7 +1631,7 @@ impl ProbeContext<'_> {
             Read,
             "catalog database get",
             "GET /v1/catalog/databases/{db}",
-            "Catalog: read",
+            Requirement::new([(Action::CatalogRead, self.database_resource())]),
             self.backend.catalog_get(CatalogResource::Database),
         )
         .await;
@@ -1323,7 +1640,7 @@ impl ProbeContext<'_> {
                 Read,
                 "catalog schema get",
                 "GET /v1/catalog/databases/{db}/schemas/{schema}",
-                "Catalog: read",
+                Requirement::new([(Action::CatalogRead, self.schema_resource())]),
                 self.backend.catalog_get(CatalogResource::Schema),
             )
             .await;
@@ -1333,7 +1650,7 @@ impl ProbeContext<'_> {
                 Read,
                 "catalog view get",
                 "GET /v1/catalog/.../views/{view}",
-                "Catalog: read",
+                Requirement::new([(Action::CatalogRead, self.table_resource(&view))]),
                 self.backend.catalog_get(CatalogResource::View(&view)),
             )
             .await;
@@ -1347,11 +1664,11 @@ impl ProbeContext<'_> {
                 Read,
                 "catalog table get",
                 "GET /v1/catalog/.../tables/{table}",
-                "Catalog: read",
+                Requirement::new([(Action::CatalogRead, self.target_resource())]),
                 self.backend.catalog_get(table),
             )
             .await;
-        let (definition, if_match) = match snapshot {
+        let (definition, expected_version) = match snapshot {
             Some(snapshot) => (snapshot.definition, snapshot.etag),
             None => (self.fallback_table_definition(), None),
         };
@@ -1359,13 +1676,16 @@ impl ProbeContext<'_> {
             Read,
             "catalog table apply dry-run preview",
             "PUT /v1/catalog/.../tables/{table}?dry_run=true",
-            "Catalog: write",
+            Requirement::new([
+                (Action::CatalogRead, self.target_resource()),
+                (Action::CatalogWrite, self.target_resource()),
+            ]),
             self.backend.catalog_apply(
                 table,
                 &definition,
                 CatalogOptions {
                     dry_run: true,
-                    if_match,
+                    expected_version,
                     ..Default::default()
                 },
             ),
@@ -1375,7 +1695,11 @@ impl ProbeContext<'_> {
             Read,
             "catalog target table delete dry-run preview",
             "DELETE /v1/catalog/.../tables/{table}?dry_run=true",
-            "Catalog: write",
+            Requirement::new([
+                (Action::CatalogRead, self.target_resource()),
+                (Action::CatalogWrite, self.target_resource()),
+                (Action::CatalogDelete, self.target_resource()),
+            ]),
             self.backend.catalog_delete(
                 table,
                 CatalogOptions {
@@ -1389,23 +1713,36 @@ impl ProbeContext<'_> {
 
         let db = &self.encoded_db;
         let schema = &self.encoded_schema;
-        for (name, path) in [
-            ("legacy list databases", "v1/databases".into()),
-            ("legacy list schemas", format!("v1/databases/{db}/schemas")),
-            (
-                "legacy list tables",
-                format!("v1/databases/{db}/schemas/{schema}/tables"),
+        rec.run(
+            Read,
+            "legacy list databases",
+            "GET /v1/databases",
+            Requirement::new([(Action::CatalogRead, Resource::Catalog)]),
+            self.backend.raw_request("GET", "v1/databases", None),
+        )
+        .await;
+        rec.run(
+            Read,
+            "legacy list schemas",
+            &format!("GET /v1/databases/{db}/schemas"),
+            Requirement::new([(Action::CatalogRead, self.database_resource())])
+                .with_note("also needs catalog:read on schema scopedb.system"),
+            self.backend
+                .raw_request("GET", &format!("v1/databases/{db}/schemas"), None),
+        )
+        .await;
+        rec.run(
+            Read,
+            "legacy list tables",
+            &format!("GET /v1/databases/{db}/schemas/{schema}/tables"),
+            Requirement::new([(Action::CatalogRead, self.schema_resource())]),
+            self.backend.raw_request(
+                "GET",
+                &format!("v1/databases/{db}/schemas/{schema}/tables"),
+                None,
             ),
-        ] {
-            rec.run(
-                Read,
-                name,
-                &format!("GET /{path}"),
-                "Catalog: read",
-                self.backend.raw_request("GET", &path, None),
-            )
-            .await;
-        }
+        )
+        .await;
         read_scratch_view
     }
 
@@ -1417,11 +1754,12 @@ impl ProbeContext<'_> {
     ) {
         use ProbeScope::{ReadWrite, Writeonly as Write};
         use StatementAction::Finish;
+        let write_target = || Requirement::new([(Action::DataWrite, self.target_resource())]);
         rec.run(
             Write,
             "table append single row",
             "POST /v1/catalog/.../tables/{table}/ingest",
-            "Tables(target): write",
+            write_target(),
             self.backend.append(&[self.event("append")], false),
         )
         .await;
@@ -1429,7 +1767,7 @@ impl ProbeContext<'_> {
             Write,
             "table append two rows",
             "POST /v1/catalog/.../tables/{table}/ingest",
-            "Tables(target): write",
+            write_target(),
             self.backend
                 .append(&[self.event("batch-1"), self.event("batch-2")], true),
         )
@@ -1439,7 +1777,7 @@ impl ProbeContext<'_> {
             Write,
             "legacy append rows",
             &format!("POST /{legacy}"),
-            "Tables(target): write",
+            write_target(),
             self.backend.raw_request(
                 "POST",
                 &legacy,
@@ -1454,7 +1792,7 @@ impl ProbeContext<'_> {
             Write,
             "transform ingest",
             "POST /v1/ingest",
-            "Unrestricted key only (proxy denies /v1/ingest for restricted keys)",
+            write_target(),
             self.backend.raw_request(
                 "POST",
                 "v1/ingest",
@@ -1467,7 +1805,7 @@ impl ProbeContext<'_> {
             Write,
             "ScopeQL INSERT without table read",
             "POST /v1/statements",
-            "Statements: read + Tables(target): write",
+            write_target(),
             self.backend.statement(&self.insert_sql("insert"), Finish),
         )
         .await;
@@ -1475,20 +1813,22 @@ impl ProbeContext<'_> {
             Write,
             "submit and cancel write statement",
             "POST /v1/statements → POST /v1/statements/{id}/cancel",
-            "Statements: read+write + Tables(target): write + same owning key",
+            write_target().with_note("same key for cancel (statement ownership)"),
             self.backend
                 .statement(&self.insert_sql("cancel"), StatementAction::Cancel),
         )
         .await;
 
         let ddl = self.identifier(&format!("{}_ddl", self.scratch_table));
-        let ddl_permission = "Unrestricted key only (restricted keys reject DDL)";
+        let ddl_requirement = || {
+            Requirement::note("requires legacy statements enabled (outside access-policy scope)")
+        };
         if rec
             .run_statement(
                 Write,
                 "DDL CREATE TABLE probe table",
                 "POST /v1/statements",
-                ddl_permission,
+                ddl_requirement(),
                 self.backend
                     .statement(&format!("CREATE TABLE {ddl} (id int, note string)"), Finish),
             )
@@ -1498,7 +1838,7 @@ impl ProbeContext<'_> {
                 Write,
                 "DDL DROP TABLE probe table",
                 "POST /v1/statements",
-                ddl_permission,
+                ddl_requirement(),
                 self.backend.statement(&format!("DROP TABLE {ddl}"), Finish),
             )
             .await;
@@ -1517,7 +1857,10 @@ impl ProbeContext<'_> {
                 Write,
                 "catalog create probe table",
                 "PUT /v1/catalog/.../tables/{table}",
-                "Catalog: write",
+                Requirement::new([
+                    (Action::CatalogRead, self.scratch_table_resource()),
+                    (Action::CatalogWrite, self.scratch_table_resource()),
+                ]),
                 self.backend
                     .catalog_apply(table, &definition, CatalogOptions::default()),
             )
@@ -1543,7 +1886,10 @@ impl ProbeContext<'_> {
                 ReadWrite,
                 "catalog read-then-apply ETag roundtrip",
                 "GET → PUT (dry run) → PUT /v1/catalog/.../tables/{table}",
-                "Catalog: read + Catalog: write",
+                Requirement::new([
+                    (Action::CatalogRead, self.scratch_table_resource()),
+                    (Action::CatalogWrite, self.scratch_table_resource()),
+                ]),
                 self.run_etag_roundtrip(table),
             )
             .await;
@@ -1559,7 +1905,11 @@ impl ProbeContext<'_> {
                 Write,
                 "catalog create probe view",
                 "PUT /v1/catalog/.../views/{view}",
-                "Catalog: write",
+                Requirement::new([
+                    (Action::CatalogRead, self.scratch_view_resource()),
+                    (Action::CatalogWrite, self.scratch_view_resource()),
+                    (Action::DataRead, self.scratch_table_resource()),
+                ]),
                 self.backend
                     .catalog_apply(view, &view_definition, CatalogOptions::default()),
             )
@@ -1571,7 +1921,7 @@ impl ProbeContext<'_> {
                     ReadWrite,
                     "catalog view get",
                     "GET /v1/catalog/.../views/{view}",
-                    "Catalog: read",
+                    Requirement::new([(Action::CatalogRead, self.scratch_view_resource())]),
                     self.backend.catalog_get(view),
                 )
                 .await;
@@ -1580,7 +1930,11 @@ impl ProbeContext<'_> {
                 Write,
                 "catalog delete probe view",
                 "DELETE /v1/catalog/.../views/{view}",
-                "Catalog: write",
+                Requirement::new([
+                    (Action::CatalogRead, self.scratch_view_resource()),
+                    (Action::CatalogWrite, self.scratch_view_resource()),
+                    (Action::CatalogDelete, self.scratch_view_resource()),
+                ]),
                 self.backend.catalog_delete(view, delete_options.clone()),
             )
             .await;
@@ -1602,7 +1956,11 @@ impl ProbeContext<'_> {
             Write,
             "catalog delete probe table",
             "DELETE /v1/catalog/.../tables/{table}",
-            "Catalog: write",
+            Requirement::new([
+                (Action::CatalogRead, self.scratch_table_resource()),
+                (Action::CatalogWrite, self.scratch_table_resource()),
+                (Action::CatalogDelete, self.scratch_table_resource()),
+            ]),
             self.backend.catalog_delete(table, delete_options),
         )
         .await;
@@ -1626,12 +1984,18 @@ pub async fn run_permission_tests(
         }
     }
     let backend = BackendContext::new(config, transport).map_err(|err| err.summary)?;
+    let other_backend = config
+        .other_api_key
+        .as_deref()
+        .map(|key| BackendContext::new_with_key(config, transport, key))
+        .transpose()
+        .map_err(|err| err.summary)?;
     let run_id = Uuid::now_v7();
     let run_id_simple = run_id.simple().to_string();
     let ctx = ProbeContext {
         config,
         backend,
-        run_id,
+        other_backend,
         run_id_str: run_id.to_string(),
         timestamp: jiff::Timestamp::now().to_string(),
         target: quote_identifier(&config.database, &config.schema, &config.table),
@@ -1642,8 +2006,13 @@ pub async fn run_permission_tests(
         scratch_view: format!("{}_{run_id_simple}", config.probe_view),
     };
     println!(
-        "Running API key permission tests: {mode} via {transport:?} (target: {})",
-        ctx.target
+        "Running API key permission tests: {mode} via {transport:?} (target: {}){}",
+        ctx.target,
+        if config.policy.is_some() {
+            "; verifying allowed and denied operations against the provided policy"
+        } else {
+            ""
+        }
     );
     if mode != TestMode::Readonly {
         println!(
@@ -1653,7 +2022,8 @@ pub async fn run_permission_tests(
     }
 
     let report = if config.pace.is_zero() {
-        let entries = ctx.run_concurrent(mode).await;
+        let mut entries = ctx.run_concurrent(mode).await;
+        entries.extend(ctx.run_ownership_checks().await);
         let mut results = Vec::with_capacity(entries.len());
         let mut skipped = 0usize;
         let mut out = BufWriter::new(io::stdout().lock());
@@ -1678,6 +2048,7 @@ pub async fn run_permission_tests(
             pace: config.pace,
             results: Vec::new(),
             skipped: 0,
+            policy: config.policy.as_ref(),
         };
         let read_scratch_view =
             mode != TestMode::Writeonly && ctx.run_paced_readonly(&mut rec, mode).await;
@@ -1690,7 +2061,10 @@ pub async fn run_permission_tests(
                 ProbeScope::ReadWrite,
                 "ScopeQL read and insert a probe row",
                 "POST /v1/statements",
-                "Statements: read + Tables(target): read+write",
+                Requirement::new([
+                    (Action::DataRead, ctx.target_resource()),
+                    (Action::DataWrite, ctx.target_resource()),
+                ]),
                 ctx.backend.statement(
                     &format!(
                         "FROM {} WHERE var['run_id']::string = '{}' SELECT time, service, name, message, var LIMIT 1 INSERT INTO {}",
@@ -1700,6 +2074,9 @@ pub async fn run_permission_tests(
                 ),
             )
             .await;
+        }
+        for entry in ctx.run_ownership_checks().await {
+            rec.record(entry);
         }
         let report = TestModeReport {
             mode,

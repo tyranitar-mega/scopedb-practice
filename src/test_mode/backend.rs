@@ -18,11 +18,9 @@ use scopedb_client::reqwest::Url;
 use scopedb_client::reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use scopedb_client::reqwest::{self, Method};
 use scopedb_client::{
-    CatalogOptions, CatalogResource as SdkCatalog, Client, ErrorKind, StatementStatus,
+    CatalogOptions, CatalogResource as SdkCatalog, Client, StatementCancelStatus,
 };
-use serde::Deserialize;
 use serde_json::Value as JsonValue;
-use uuid::Uuid;
 
 use super::curl::Curl;
 use super::{
@@ -44,7 +42,6 @@ enum Backend {
 pub(super) enum StatementAction {
     Finish,
     Lookup,
-    CallerId(Uuid),
     Cancel,
 }
 
@@ -101,6 +98,14 @@ pub(super) struct BackendContext<'a> {
 
 impl<'a> BackendContext<'a> {
     pub(super) fn new(config: &'a Config, transport: Transport) -> Result<Self, ProbeFailure> {
+        Self::new_with_key(config, transport, &config.api_key)
+    }
+
+    pub(super) fn new_with_key(
+        config: &'a Config,
+        transport: Transport,
+        api_key: &str,
+    ) -> Result<Self, ProbeFailure> {
         let transport = match transport {
             Transport::Sdk => {
                 let base_url = parse_base_url(&config.endpoint)?;
@@ -110,17 +115,17 @@ impl<'a> BackendContext<'a> {
                     .build()
                     .map_err(|err| ProbeFailure::local(err.to_string()))?;
                 let client = Client::builder(&config.endpoint)
-                    .api_key(&config.api_key)
+                    .api_key(api_key)
                     .http_client(http.clone())
                     .build()?;
                 Backend::Sdk {
                     client,
                     http,
                     base_url,
-                    auth: bearer_header(&config.api_key)?,
+                    auth: bearer_header(api_key)?,
                 }
             }
-            Transport::Curl => Backend::Curl(Curl::new(&config.endpoint, &config.api_key)?),
+            Transport::Curl => Backend::Curl(Curl::new(&config.endpoint, api_key)?),
         };
         Ok(Self {
             transport,
@@ -144,66 +149,30 @@ impl<'a> BackendContext<'a> {
                     StatementAction::Finish => {
                         statement.execute().await?;
                     }
-                    StatementAction::CallerId(id) => {
-                        statement.with_statement_id(id).execute().await?;
-                    }
                     StatementAction::Lookup => {
-                        let mut handle = statement
-                            .with_max_estimated(Duration::from_secs(30))
-                            .submit()
-                            .await?;
+                        let mut handle = statement.submit().await?;
+                        let id = handle.statement_id().to_owned();
                         handle.wait().await?;
-                        client
-                            .statement_handle(handle.statement_id())
-                            .wait()
-                            .await?;
+                        client.statement_handle(id).wait().await?;
                     }
                     StatementAction::Cancel => {
-                        let mut submitted = statement.submit().await?;
-                        if matches!(submitted.snapshot(), Some(StatementStatus::Failed(_))) {
-                            submitted.wait().await?;
-                        }
-                        // ScopeDB v0.8 answers /cancel with `{statement_id, status}` only, which scopedb-client 0.6.0
-                        // and earlier decode as a full statement status, so talk to /cancel directly until the SDK
-                        // ships v0.8 support.
-                        let body = self
-                            .raw_request_body(
-                                "POST",
-                                &format!("v1/statements/{}/cancel", submitted.statement_id()),
-                                None,
-                            )
-                            .await?;
-                        #[derive(Deserialize)]
-                        struct CancelStatus {
-                            status: String,
-                        }
-                        if let Ok(resp) = serde_json::from_str::<CancelStatus>(&body) {
-                            match resp.status.as_str() {
-                                "cancelled" => return Ok(None),
-                                "finished" => {
-                                    return Ok(Some("Statement finished before cancellation."));
-                                }
-                                _ => (),
+                        let mut handle = statement.submit().await?;
+                        match handle.cancel().await?.status {
+                            StatementCancelStatus::Cancelled => return Ok(None),
+                            StatementCancelStatus::Finished => {
+                                return Ok(Some("Statement finished before cancellation."));
                             }
-                        }
-                        let mut handle = client.statement_handle(submitted.statement_id());
-                        match handle.wait().await {
-                            Ok(_) => return Ok(Some("Statement finished before cancellation.")),
-                            Err(err) if err.kind() == ErrorKind::StatementCancelled => (),
-                            Err(err) => return Err(err.into()),
+                            StatementCancelStatus::Failed => {
+                                handle.wait().await?;
+                                return Ok(Some("Statement finished before cancellation."));
+                            }
                         }
                     }
                 }
                 Ok(None)
             }
             Backend::Curl(client) => {
-                let caller_id = match action {
-                    StatementAction::CallerId(id) => Some(id),
-                    _ => None,
-                };
-                let mut stmt = client
-                    .submit(sql, caller_id, matches!(action, StatementAction::Lookup))
-                    .await?;
+                let mut stmt = client.submit(sql).await?;
                 match action {
                     StatementAction::Lookup => stmt = client.refresh(stmt.id()).await?,
                     StatementAction::Cancel => stmt = client.cancel(stmt.id()).await?,
@@ -213,6 +182,20 @@ impl<'a> BackendContext<'a> {
                     .wait(stmt, matches!(action, StatementAction::Cancel))
                     .await
             }
+        }
+    }
+
+    pub(super) async fn submit_statement_id(&self, sql: &str) -> Result<String, ProbeFailure> {
+        match &self.transport {
+            Backend::Sdk { client, .. } => {
+                let handle = client
+                    .statement(sql)
+                    .with_max_elapsed(Duration::from_secs(30))
+                    .submit()
+                    .await?;
+                Ok(handle.statement_id().to_owned())
+            }
+            Backend::Curl(client) => Ok(client.submit(sql).await?.id().to_owned()),
         }
     }
 
@@ -278,19 +261,6 @@ impl<'a> BackendContext<'a> {
         Ok(())
     }
 
-    async fn raw_request_body(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<(&str, String)>,
-    ) -> Result<String, ProbeFailure> {
-        let response = self.send_sdk_raw(method, path, body).await?;
-        response
-            .text()
-            .await
-            .map_err(|err| ProbeFailure::local(format!("failed to read /{path} response: {err}")))
-    }
-
     async fn send_sdk_raw(
         &self,
         method: &str,
@@ -351,7 +321,7 @@ impl<'a> BackendContext<'a> {
                     .await?;
                 Ok(CatalogSnapshot {
                     definition: snapshot.definition,
-                    etag: Some(snapshot.etag),
+                    etag: Some(snapshot.version),
                 })
             }
             Backend::Curl(client) => {
@@ -383,7 +353,7 @@ impl<'a> BackendContext<'a> {
                     .sdk(client, &self.config.database, &self.config.schema)
                     .apply(definition, options)
                     .await?;
-                Ok(Some(result.etag))
+                Ok(Some(result.version))
             }
             Backend::Curl(client) => {
                 let mut path = resource.path(&self.encoded_db, &self.encoded_schema);
@@ -395,7 +365,7 @@ impl<'a> BackendContext<'a> {
                         "PUT",
                         &path,
                         Some(("application/json", definition.to_string())),
-                        options.if_match.as_deref(),
+                        options.expected_version.as_deref(),
                     )
                     .await?;
                 Ok(response.etag)
@@ -425,7 +395,7 @@ impl<'a> BackendContext<'a> {
                     path.push_str("?allow_destructive=true");
                 }
                 client
-                    .request("DELETE", &path, None, options.if_match.as_deref())
+                    .request("DELETE", &path, None, options.expected_version.as_deref())
                     .await?;
             }
         }

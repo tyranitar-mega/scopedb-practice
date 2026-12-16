@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
 use scopedb_client::StatementEstimatedProgress;
 use scopedb_practice::Config;
 use scopedb_practice::run_bulk_import;
@@ -21,12 +25,27 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+
+const TABLE_PATH: &str = "/v1/catalog/databases/scopedb/schemas/public/tables/events";
+const INGEST_PATH: &str = "/v1/catalog/databases/scopedb/schemas/public/tables/events/ingest";
 
 #[derive(Debug, Clone)]
 struct RecordedRequest {
     method: String,
     path: String,
     authorization: Option<String>,
+    body: Vec<u8>,
+    content_encoding: Option<String>,
+}
+
+impl RecordedRequest {
+    fn decoded_body(&self) -> Vec<u8> {
+        match self.content_encoding.as_deref() {
+            Some("zstd") => zstd::stream::decode_all(self.body.as_slice()).unwrap(),
+            _ => self.body.clone(),
+        }
+    }
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> RecordedRequest {
@@ -50,6 +69,7 @@ async fn read_http_request(stream: &mut TcpStream) -> RecordedRequest {
 
     let mut content_length = 0usize;
     let mut authorization = None;
+    let mut content_encoding = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name_lower = name.trim().to_ascii_lowercase();
@@ -58,6 +78,8 @@ async fn read_http_request(stream: &mut TcpStream) -> RecordedRequest {
                 content_length = value_trimmed.parse().unwrap();
             } else if name_lower == "authorization" {
                 authorization = Some(value_trimmed);
+            } else if name_lower == "content-encoding" {
+                content_encoding = Some(value_trimmed.to_ascii_lowercase());
             }
         }
     }
@@ -72,22 +94,56 @@ async fn read_http_request(stream: &mut TcpStream) -> RecordedRequest {
         method,
         path,
         authorization,
+        body: buf[header_end..header_end + content_length].to_vec(),
+        content_encoding,
     }
 }
 
-async fn write_json_response(stream: &mut TcpStream, status: u16, body: &JsonValue) {
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    etag: Option<&str>,
+    body: &JsonValue,
+) {
     let payload = serde_json::to_vec(body).unwrap();
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        403 => "Forbidden",
+        404 => "Not Found",
         _ => "Error",
     };
+    let etag = etag
+        .map(|tag| format!("ETag: {tag}\r\n"))
+        .unwrap_or_default();
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     stream.write_all(response.as_bytes()).await.unwrap();
     stream.write_all(&payload).await.unwrap();
     stream.flush().await.unwrap();
+}
+
+fn statement_response(statement_id: &str, result_rows: &[Vec<&str>]) -> JsonValue {
+    json!({
+        "statement_id": statement_id,
+        "status": "finished",
+        "created_at": "2026-10-26T06:00:00Z",
+        "progress": StatementEstimatedProgress::default(),
+        "result_set": {
+            "metadata": {
+                "fields": if result_rows.is_empty() {
+                    json!([])
+                } else {
+                    json!([{ "name": "ready", "data_type": "int" }])
+                },
+                "num_rows": result_rows.len()
+            },
+            "format": "json",
+            "rows": result_rows
+        }
+    })
 }
 
 #[tokio::test]
@@ -96,65 +152,84 @@ async fn end_to_end_bulk_import_workflow() {
     let max_batch_rows = 25usize;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-    let server = tokio::spawn(async move {
-        let mut statement_seq = 0usize;
-        let mut append_batches = 0usize;
-        for _ in 0..4 {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let req = read_http_request(&mut socket).await;
-            assert_eq!(req.authorization.as_deref(), Some("Bearer bulk-secret-key"));
+    let statement_requests = Arc::new(AtomicUsize::new(0));
+    let appended_rows = Arc::new(AtomicUsize::new(0));
+    let created_table = Arc::new(AtomicUsize::new(0));
 
-            match (req.method.as_str(), req.path.as_str()) {
-                ("POST", "/v1/statements") => {
-                    let current = statement_seq;
-                    statement_seq += 1;
-                    let response = if current == 0 {
-                        json!({
-                            "statement_id": "00000000-0000-0000-0000-000000000011",
-                            "status": "finished",
-                            "created_at": "2026-10-26T06:00:00Z",
-                            "progress": StatementEstimatedProgress::default(),
-                            "result_set": {
-                                "metadata": {
-                                    "fields": [{ "name": "ready", "data_type": "int" }],
-                                    "num_rows": 1
-                                },
-                                "format": "json",
-                                "rows": [["1"]]
-                            }
-                        })
-                    } else {
-                        json!({
-                            "statement_id": "00000000-0000-0000-0000-000000000012",
-                            "status": "finished",
-                            "created_at": "2026-10-26T06:00:01Z",
-                            "progress": StatementEstimatedProgress::default(),
-                            "result_set": {
-                                "metadata": {
-                                    "fields": [],
-                                    "num_rows": 0
-                                },
-                                "format": "json",
-                                "rows": []
-                            }
-                        })
-                    };
-                    write_json_response(&mut socket, 200, &response).await;
+    let server = tokio::spawn({
+        let statement_requests = Arc::clone(&statement_requests);
+        let appended_rows = Arc::clone(&appended_rows);
+        let created_table = Arc::clone(&created_table);
+        async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let (mut socket, _) = accepted.unwrap();
+                let req = read_http_request(&mut socket).await;
+                assert_eq!(req.authorization.as_deref(), Some("Bearer bulk-secret-key"));
+                match (req.method.as_str(), req.path.as_str()) {
+                    ("POST", "/v1/statements") => {
+                        statement_requests.fetch_add(1, Ordering::SeqCst);
+                        let response = statement_response(
+                            "00000000-0000-0000-0000-000000000011",
+                            &[vec!["1"]],
+                        );
+                        write_json_response(&mut socket, 200, None, &response).await;
+                    }
+                    ("GET", TABLE_PATH) => {
+                        write_json_response(
+                            &mut socket,
+                            404,
+                            None,
+                            &json!({
+                                "error": {
+                                    "code": "not_found",
+                                    "message": "catalog resource does not exist"
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    ("PUT", TABLE_PATH) => {
+                        created_table.fetch_add(1, Ordering::SeqCst);
+                        let definition: JsonValue =
+                            serde_json::from_slice(&req.decoded_body()).unwrap();
+                        assert_eq!(definition["name"], "events");
+                        write_json_response(
+                            &mut socket,
+                            200,
+                            Some("\"etag-1\""),
+                            &json!({
+                                "before": null,
+                                "after": definition,
+                                "destructive": false
+                            }),
+                        )
+                        .await;
+                    }
+                    ("POST", INGEST_PATH) => {
+                        let ndjson = req.decoded_body();
+                        let rows = String::from_utf8_lossy(&ndjson)
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .count();
+                        appended_rows.fetch_add(rows, Ordering::SeqCst);
+                        write_json_response(
+                            &mut socket,
+                            200,
+                            None,
+                            &json!({ "status": "committed", "num_rows_inserted": rows }),
+                        )
+                        .await;
+                    }
+                    (method, path) => panic!("unexpected request: {method} {path}"),
                 }
-                ("POST", "/v1/catalog/databases/scopedb/schemas/public/tables/events/ingest") => {
-                    append_batches += 1;
-                    write_json_response(
-                        &mut socket,
-                        200,
-                        &json!({ "status": "committed", "num_rows_inserted": max_batch_rows }),
-                    )
-                    .await;
-                }
-                (method, path) => panic!("unexpected request: {method} {path}"),
             }
         }
-        assert_eq!(append_batches, 2);
     });
 
     let backup_path =
@@ -186,11 +261,15 @@ async fn end_to_end_bulk_import_workflow() {
     .unwrap();
 
     let report = run_bulk_import(&config).await.unwrap();
+    let _ = shutdown_tx.send(());
     server.await.unwrap();
 
     assert_eq!(report.rows_generated, bulk_rows);
     assert_eq!(report.committed_rows, bulk_rows as u64);
     assert_eq!(report.backup_file, backup_path);
+    assert_eq!(created_table.load(Ordering::SeqCst), 1);
+    assert_eq!(appended_rows.load(Ordering::SeqCst), bulk_rows);
+    assert_eq!(statement_requests.load(Ordering::SeqCst), 1);
 
     let content = std::fs::read_to_string(&backup_path).unwrap();
     std::fs::remove_file(&backup_path).unwrap();

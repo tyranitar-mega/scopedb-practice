@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod access_policy;
 pub mod test_mode;
+
+use access_policy::AccessPolicy;
 
 use std::env;
 use std::error::Error;
@@ -30,7 +33,6 @@ use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
 use scopedb_client::Client;
-use scopedb_client::Table;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 
@@ -84,7 +86,7 @@ pub struct TableArgs {
 #[command(
     name = "scopedb-practice",
     about = "Bulk-import random events into ScopeDB or check API key permissions",
-    after_help = "Required environment variables:\n  SCOPEDB_ENDPOINT  HTTPS base URL of the ScopeDB workspace API\n  SCOPEDB_API_KEY   Bearer API key for the workspace",
+    after_help = "Required environment variables:\n  SCOPEDB_ENDPOINT      HTTPS base URL of the ScopeDB workspace API\n  SCOPEDB_API_KEY       Bearer API key for the workspace\nOptional environment variable (permissions command):\n  SCOPEDB_OTHER_API_KEY  A second API key in the same workspace for cross-key statement ownership checks",
     args_conflicts_with_subcommands = true
 )]
 pub struct CliArgs {
@@ -186,6 +188,13 @@ pub struct PermissionArgs {
         help = "Delay in milliseconds between API probes"
     )]
     pub pace_ms: u64,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Access policy JSON file for the API key; verify probes against the policy's allowed and denied operations"
+    )]
+    pub policy: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +212,8 @@ pub struct Config {
     pub probe_table: String,
     pub probe_view: String,
     pub pace: Duration,
+    pub policy: Option<AccessPolicy>,
+    pub other_api_key: Option<String>,
 }
 
 impl Config {
@@ -215,10 +226,20 @@ impl Config {
     }
 
     pub fn from_env_and_permission_args(args: PermissionArgs) -> Result<Self, Box<dyn Error>> {
+        let policy = args
+            .policy
+            .map(|path| AccessPolicy::from_file(&path))
+            .transpose()?;
+        let other_api_key = env::var("SCOPEDB_OTHER_API_KEY")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         Ok(Self {
             probe_table: args.probe_table,
             probe_view: args.probe_view,
             pace: Duration::from_millis(args.pace_ms),
+            policy,
+            other_api_key,
             ..Self::from_env_and_table_args(args.target)?
         })
     }
@@ -279,6 +300,8 @@ impl Config {
             probe_table: DEFAULT_PROBE_TABLE.to_string(),
             probe_view: DEFAULT_PROBE_VIEW.to_string(),
             pace: Duration::ZERO,
+            policy: None,
+            other_api_key: None,
         }
     }
 }
@@ -351,7 +374,7 @@ pub async fn run_bulk_import(config: &Config) -> Result<BulkImportReport, Box<dy
         .with_database(&config.database)
         .with_schema(&config.schema);
 
-    prepare_destination_table(&client, &table).await?;
+    ensure_destination_table(&client, &config.database, &config.schema, &config.table).await?;
     println!("Prepared destination table {}", table.identifier());
 
     let seed = SystemTime::now()
@@ -539,20 +562,31 @@ impl SplitMix64 {
     }
 }
 
-async fn prepare_destination_table(
+pub async fn ensure_destination_table(
     client: &Client,
-    table: &Table,
+    database: &str,
+    schema: &str,
+    table: &str,
 ) -> Result<(), scopedb_client::Error> {
-    let statement = format!(
-        "CREATE TABLE IF NOT EXISTS {} (
-            time timestamp,
-            service string,
-            name string,
-            message string,
-            var object
-        )",
-        table.identifier()
-    );
-    client.query(statement).await?;
-    Ok(())
+    let resource = client.catalog().table(database, schema, table).raw();
+    match resource.get().await {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == scopedb_client::ErrorKind::NotFound => {
+            let definition = json!({
+                "name": table,
+                "columns": [
+                    {"name": "time", "data_type": "timestamp"},
+                    {"name": "service", "data_type": "string"},
+                    {"name": "name", "data_type": "string"},
+                    {"name": "message", "data_type": "string"},
+                    {"name": "var", "data_type": "object"},
+                ],
+            });
+            resource
+                .apply(&definition, scopedb_client::CatalogOptions::default())
+                .await?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }

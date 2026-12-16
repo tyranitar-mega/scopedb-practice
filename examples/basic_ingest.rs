@@ -27,6 +27,7 @@ use scopedb_client::reqwest::header::CONTENT_TYPE;
 use scopedb_client::reqwest::header::HeaderValue;
 use scopedb_practice::Config;
 use scopedb_practice::TableArgs;
+use scopedb_practice::ensure_destination_table;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -131,7 +132,7 @@ async fn try_main() -> Result<(), Box<dyn Error>> {
         .with_database(&config.database)
         .with_schema(&config.schema);
 
-    prepare_destination_table(&client, &table).await?;
+    ensure_destination_table(&client, &config.database, &config.schema, &config.table).await?;
     println!("Prepared destination table {}", table.identifier());
 
     if matches!(write_path, WritePath::Ingest | WritePath::Both) {
@@ -153,24 +154,6 @@ async fn try_main() -> Result<(), Box<dyn Error>> {
         println!("  {row:?}");
     }
 
-    Ok(())
-}
-
-async fn prepare_destination_table(
-    client: &Client,
-    table: &Table,
-) -> Result<(), scopedb_client::Error> {
-    let statement = format!(
-        "CREATE TABLE IF NOT EXISTS {} (
-            time timestamp,
-            service string,
-            name string,
-            message string,
-            var object
-        )",
-        table.identifier()
-    );
-    client.query(statement).await?;
     Ok(())
 }
 

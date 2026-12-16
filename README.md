@@ -81,12 +81,12 @@ cargo run --example basic_ingest -- --write-path both
 ### 3. API Key Permission Checks (`permissions`)
 
 Use `permissions` with an explicit `--mode`. The default transport uses the Rust
-SDK where supported. To send direct HTTP requests instead, use `--transport curl`:
-it sends plain, uncompressed JSON (NDJSON for row batches) and treats server-issued
-statement IDs as opaque, passing them back unchanged for lookup and cancellation.
-The only extra runtime dependency is the `curl` binary on `PATH`; no Bash script,
-`jq`, or `uuidgen` is needed. The curl transport requires HTTPS except for local
-loopback tests.
+SDK. To send direct HTTP requests instead, use `--transport curl`: it sends plain,
+uncompressed JSON (NDJSON for row batches) and treats server-issued statement IDs
+as opaque, passing them back unchanged for lookup and cancellation. The only extra
+runtime dependency is the `curl` binary on `PATH`; no Bash script, `jq`, or
+`uuidgen` is needed. The curl transport requires HTTPS except for local loopback
+tests; the SDK transport also accepts an `http://127.0.0.1:<port>` endpoint.
 
 ```bash
 export SCOPEDB_ENDPOINT="https://<your-workspace-endpoint>"
@@ -107,6 +107,13 @@ cargo run -- permissions --mode all --transport curl --pace-ms 200
 | `--probe-table <PREFIX>` | `events_perm_probe` | Prefix for the generated scratch table name. |
 | `--probe-view <PREFIX>` | `events_perm_probe_view` | Prefix for the generated scratch view name. |
 | `--pace-ms <MS>` | `0` | Delay between API probes in milliseconds. |
+| `--policy <FILE>` | — | ScopeDB access policy JSON (`{"rules": [...]}`) for the key; when given, each probe is checked against the policy's allowed and denied operations. |
+
+Optional environment variable: `SCOPEDB_OTHER_API_KEY` is a second API key in the
+same workspace. When set, two extra probes check statement ownership: the other
+key must receive HTTP 404 when it reads or cancels a statement submitted with
+`SCOPEDB_API_KEY`, while the submitting key still can. Statement ownership is
+built in by the key's principal (`api_key:<id>`), not configured in the policy.
 
 **Use a test workspace.** `writeonly` and `all` write sample rows to the target
 table and create and delete scratch objects whose names have a per-run suffix.
@@ -116,23 +123,83 @@ have taken effect. `readonly` does not commit catalog changes. If the schema has
 no views, `readonly` skips reading a view; `all` reads its scratch view before
 deleting it.
 
-The modes select probes; they do not set expected permissions for your key. The
-command reports denied requests and other failures, continues with the remaining
-probes, and exits nonzero if any fail. A restricted key can therefore fail some
-probes as intended.
+#### Access policies
+
+Since ScopeDB authorization moved into the engine, an API key's `permissions` is
+an optional access policy object (`{"rules": [...]}`). Omitting `permissions`
+(or sending `[]`) creates an unrestricted key; `{"rules": []}` denies every
+action. Each rule has an `effect` (`allow` or `deny`), non-empty `actions`, and
+non-empty `resources`. Deny overrides allow, and anything unmatched is denied.
+The actions are `data:read`, `data:write`, `data:delete`, `catalog:read`,
+`catalog:write`, and `catalog:delete`; resources are `catalog`, `database`
+(`name`), `schema` (`database`, `name`), and `table` (`database`, `schema`,
+`name`). Container resources also cover their descendants.
+
+Statement submission and lookup/cancel access are not part of the policy:
+any valid key can submit a statement, and a statement can be read or cancelled
+only by the key (principal) that submitted it. Query, ingest, and catalog
+operations check the policy; `EXPLAIN` checks the permissions of the statement it
+explains, `UPDATE` also needs `data:delete`, and defining or changing a view
+needs `data:read` on the tables it references. `catalog:write` and
+`catalog:delete` require `catalog:read` on the same resource, and a destructive
+delete also needs `catalog:delete`.
+
+For local testing, run the command against the devstack Proxy endpoint
+(`SCOPEDB_ENDPOINT=http://127.0.0.1:8090`) and pass `--pace-ms 300` or higher:
+the default concurrent probes can exceed devstack's query rate limit
+(10 requests/second with a burst of 20). The default binary prepares the
+`events` table through the catalog API, so one unrestricted bulk-import run is
+enough to create the target table before testing restricted keys.
+
+When `--policy <FILE>` is passed, the command compares each probe's outcome with
+the policy: an operation the policy allows must succeed, an operation it denies
+must fail with `forbidden` (HTTP 403, or a failed statement whose error code is
+`forbidden`), and any mismatch is reported as a failure. Without `--policy`, a
+denied request is reported as a failure like any other non-success. Probes that
+need legacy statements (`SHOW`, `DESCRIBE`, DDL statements) or system views are
+reported as skipped when the server has those features disabled, which is the
+default for local devstack.
+
+Example policies for the default target table `scopedb.public.events`:
+
+- Read-only table access:
+
+  ```json
+  {"rules":[{"effect":"allow","actions":["data:read"],"resources":[{"type":"table","database":"scopedb","schema":"public","name":"events"}]}]}
+  ```
+
+- Write-only table access:
+
+  ```json
+  {"rules":[{"effect":"allow","actions":["data:write"],"resources":[{"type":"table","database":"scopedb","schema":"public","name":"events"}]}]}
+  ```
+
+- A key that can pass every probe in a local `all` run (catalog reads, catalog
+  writes in the target schema, and data reads/writes on its tables):
+
+  ```json
+  {"rules":[
+    {"effect":"allow","actions":["catalog:read"],"resources":[{"type":"catalog"}]},
+    {"effect":"allow","actions":["catalog:write","catalog:delete"],"resources":[{"type":"schema","database":"scopedb","name":"public"}]},
+    {"effect":"allow","actions":["data:read","data:write"],"resources":[{"type":"schema","database":"scopedb","name":"public"}]}
+  ]}
+  ```
 
 ## What the Program Does
 
 1. **Verifies Connectivity**: Connects to `SCOPEDB_ENDPOINT` using `SCOPEDB_API_KEY` and executes `SELECT 1 AS ready`.
-2. **Prepares the Destination Table**: Creates the destination table if it does not already exist:
-   ```sql
-   CREATE TABLE IF NOT EXISTS `scopedb`.`public`.`events` (
-       time timestamp,
-       service string,
-       name string,
-       message string,
-       var object
-   )
+2. **Prepares the Destination Table**: Looks up the destination table through the catalog API and creates it if it does not exist:
+   ```json
+   {
+     "name": "events",
+     "columns": [
+       {"name": "time", "data_type": "timestamp"},
+       {"name": "service", "data_type": "string"},
+       {"name": "name", "data_type": "string"},
+       {"name": "message", "data_type": "string"},
+       {"name": "var", "data_type": "object"}
+     ]
+   }
    ```
 3. **Ingests Events**:
    - **Transform Ingest (`POST /v1/ingest`)**: Sends raw JSON events and reshapes each row (`$0`) on the server with ScopeQL before inserting into the destination table:
