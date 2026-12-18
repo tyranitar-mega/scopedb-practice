@@ -425,6 +425,31 @@ async fn readonly_mode_executes_all_read_queries_and_catalog_apis() {
             .iter()
             .any(|r| r.name == "catalog view get" && r.passed())
     );
+    let ready = report
+        .results
+        .iter()
+        .find(|r| r.name == "table-free query (SELECT 1)")
+        .unwrap();
+    assert_eq!(ready.statement.as_deref(), Some("SELECT 1 AS ready"));
+    let target = report
+        .results
+        .iter()
+        .find(|r| r.name == "query target table (SELECT)")
+        .unwrap();
+    assert!(
+        target
+            .statement
+            .as_deref()
+            .unwrap()
+            .starts_with("FROM `scopedb`.`public`.`events` SELECT"),
+        "{target:#?}"
+    );
+    let root = report
+        .results
+        .iter()
+        .find(|r| r.name == "catalog root get")
+        .unwrap();
+    assert_eq!(root.statement, None);
 }
 
 #[tokio::test]
@@ -487,6 +512,32 @@ async fn writeonly_mode_collects_and_reports_restricted_failures_without_stoppin
         assert_eq!(failure.http_status, Some(403));
         assert_eq!(failure.error_code.as_deref(), Some("forbidden"));
     }
+    let create = report
+        .results
+        .iter()
+        .find(|r| r.name == "DDL CREATE TABLE probe table")
+        .unwrap();
+    assert!(
+        create
+            .statement
+            .as_deref()
+            .unwrap()
+            .starts_with("CREATE TABLE "),
+        "{create:#?}"
+    );
+    let transform = report
+        .results
+        .iter()
+        .find(|r| r.name == "transform ingest")
+        .unwrap();
+    assert!(
+        transform
+            .statement
+            .as_deref()
+            .unwrap()
+            .starts_with("SELECT NOW() AS time"),
+        "{transform:#?}"
+    );
 }
 
 #[tokio::test]
@@ -715,6 +766,28 @@ async fn curl_cli_polls_and_cancels_opaque_ids_and_continues_after_failures() {
     );
     assert!(
         failures[1].contains("200") && failures[1].contains("mock statement failure"),
+        "{stdout}"
+    );
+    let statements: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("       statement: "))
+        .collect();
+    assert!(statements.contains(&"SELECT 1 AS ready"), "{stdout}");
+    assert!(
+        statements
+            .iter()
+            .any(|sql| sql.starts_with("CREATE TABLE ")),
+        "{stdout}"
+    );
+    let drop_failure = stdout
+        .lines()
+        .position(|line| line.starts_with("[FAIL]") && line.contains("DDL DROP TABLE probe table"))
+        .unwrap();
+    assert!(
+        stdout
+            .lines()
+            .nth(drop_failure + 1)
+            .is_some_and(|line| line.starts_with("       statement: DROP TABLE ")),
         "{stdout}"
     );
 

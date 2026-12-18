@@ -160,6 +160,10 @@ need legacy statements (`SHOW`, `DESCRIBE`, DDL statements) or system views are
 reported as skipped when the server has those features disabled, which is the
 default for local devstack.
 
+Each probe that submits a SQL statement prints the exact statement on the line
+below its result (`       statement: ...`), including probes that pass, fail, or
+are skipped.
+
 Example policies for the default target table `scopedb.public.events`:
 
 - Read-only table access:

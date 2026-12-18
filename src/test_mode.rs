@@ -97,6 +97,7 @@ pub struct ProbeResult {
     pub name: String,
     pub api: String,
     pub required_permission: String,
+    pub statement: Option<String>,
     pub failure: Option<ProbeFailure>,
 }
 
@@ -150,6 +151,7 @@ enum ProbeEntry {
     Skipped {
         scope: ProbeScope,
         name: &'static str,
+        statement: Option<String>,
         reason: &'static str,
     },
 }
@@ -185,14 +187,30 @@ impl PacedRecorder<'_> {
         requirement: Requirement,
         future: impl Future<Output = Result<T, ProbeFailure>>,
     ) -> Option<T> {
+        self.run_with_statement(scope, name, api, requirement, None, future)
+            .await
+    }
+
+    async fn run_with_statement<T>(
+        &mut self,
+        scope: ProbeScope,
+        name: &'static str,
+        api: &str,
+        requirement: Requirement,
+        statement: Option<&str>,
+        future: impl Future<Output = Result<T, ProbeFailure>>,
+    ) -> Option<T> {
         self.pace_before_next().await;
         let expectation = requirement.expectation(self.policy);
         let (entry, value) = run_probe(
             self.key,
-            scope,
-            name,
-            api,
-            &requirement,
+            Probe {
+                scope,
+                name,
+                api,
+                requirement: &requirement,
+                statement,
+            },
             expectation,
             future,
         )
@@ -207,16 +225,20 @@ impl PacedRecorder<'_> {
         name: &'static str,
         api: &str,
         requirement: Requirement,
+        statement: &str,
         future: impl Future<Output = Result<Option<&'static str>, ProbeFailure>>,
     ) -> bool {
         self.pace_before_next().await;
         let expectation = requirement.expectation(self.policy);
         let (entry, ok) = run_statement_probe(
             self.key,
-            scope,
-            name,
-            api,
-            &requirement,
+            Probe {
+                scope,
+                name,
+                api,
+                requirement: &requirement,
+                statement: Some(statement),
+            },
             expectation,
             future,
         )
@@ -235,10 +257,17 @@ impl PacedRecorder<'_> {
         }
     }
 
-    fn skip(&mut self, scope: ProbeScope, name: &'static str, reason: &'static str) {
+    fn skip(
+        &mut self,
+        scope: ProbeScope,
+        name: &'static str,
+        statement: Option<&str>,
+        reason: &'static str,
+    ) {
         self.record(ProbeEntry::Skipped {
             scope,
             name,
+            statement: statement.map(str::to_owned),
             reason,
         });
     }
@@ -280,42 +309,50 @@ fn redact_failure(key: &str, failure: &mut ProbeFailure) {
     }
 }
 
-fn pass_entry(
+struct Probe<'a> {
     scope: ProbeScope,
     name: &'static str,
-    api: &str,
-    requirement: &Requirement,
-    note: Option<&'static str>,
-) -> ProbeEntry {
-    ProbeEntry::Result {
-        result: ProbeResult {
-            scope,
-            name: name.to_owned(),
-            api: api.to_owned(),
-            required_permission: requirement.description(),
-            failure: None,
-        },
-        note,
-    }
+    api: &'a str,
+    requirement: &'a Requirement,
+    statement: Option<&'a str>,
 }
 
-fn fail_entry(
-    scope: ProbeScope,
-    name: &'static str,
-    api: &str,
-    requirement: &Requirement,
-    failure: ProbeFailure,
-    note: Option<&'static str>,
-) -> ProbeEntry {
-    ProbeEntry::Result {
-        result: ProbeResult {
-            scope,
-            name: name.to_owned(),
-            api: api.to_owned(),
-            required_permission: requirement.description(),
-            failure: Some(failure),
-        },
-        note,
+impl Probe<'_> {
+    fn passed(&self, note: Option<&'static str>) -> ProbeEntry {
+        ProbeEntry::Result {
+            result: ProbeResult {
+                scope: self.scope,
+                name: self.name.to_owned(),
+                api: self.api.to_owned(),
+                required_permission: self.requirement.description(),
+                statement: self.statement.map(str::to_owned),
+                failure: None,
+            },
+            note,
+        }
+    }
+
+    fn failed(&self, failure: ProbeFailure, note: Option<&'static str>) -> ProbeEntry {
+        ProbeEntry::Result {
+            result: ProbeResult {
+                scope: self.scope,
+                name: self.name.to_owned(),
+                api: self.api.to_owned(),
+                required_permission: self.requirement.description(),
+                statement: self.statement.map(str::to_owned),
+                failure: Some(failure),
+            },
+            note,
+        }
+    }
+
+    fn skipped(&self, reason: &'static str) -> ProbeEntry {
+        ProbeEntry::Skipped {
+            scope: self.scope,
+            name: self.name,
+            statement: self.statement.map(str::to_owned),
+            reason,
+        }
     }
 }
 
@@ -333,28 +370,22 @@ fn is_feature_disabled(failure: &ProbeFailure) -> bool {
 
 async fn run_probe<T>(
     key: &str,
-    scope: ProbeScope,
-    name: &'static str,
-    api: &str,
-    requirement: &Requirement,
+    probe: Probe<'_>,
     expectation: Expectation,
     future: impl Future<Output = Result<T, ProbeFailure>>,
 ) -> (ProbeEntry, Option<T>) {
     match future.await {
         Ok(value) => match expectation {
             Expectation::Deny => {
-                let denied = requirement
+                let denied = probe
+                    .requirement
                     .checks()
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join("; ");
                 (
-                    fail_entry(
-                        scope,
-                        name,
-                        api,
-                        requirement,
+                    probe.failed(
                         ProbeFailure::local(format!(
                             "operation succeeded but the provided policy denies {denied}"
                         )),
@@ -363,64 +394,45 @@ async fn run_probe<T>(
                     Some(value),
                 )
             }
-            _ => (pass_entry(scope, name, api, requirement, None), Some(value)),
+            _ => (probe.passed(None), Some(value)),
         },
         Err(mut failure) => {
             redact_failure(key, &mut failure);
             if is_feature_disabled(&failure) {
                 return (
-                    ProbeEntry::Skipped {
-                        scope,
-                        name,
-                        reason: "server has legacy statements or system views disabled",
-                    },
+                    probe.skipped("server has legacy statements or system views disabled"),
                     None,
                 );
             }
             if expectation == Expectation::Deny && is_forbidden(&failure) {
                 return (
-                    pass_entry(
-                        scope,
-                        name,
-                        api,
-                        requirement,
-                        Some("denied by the provided policy as expected"),
-                    ),
+                    probe.passed(Some("denied by the provided policy as expected")),
                     None,
                 );
             }
-            (
-                fail_entry(scope, name, api, requirement, failure, None),
-                None,
-            )
+            (probe.failed(failure, None), None)
         }
     }
 }
 
 async fn run_statement_probe(
     key: &str,
-    scope: ProbeScope,
-    name: &'static str,
-    api: &str,
-    requirement: &Requirement,
+    probe: Probe<'_>,
     expectation: Expectation,
     future: impl Future<Output = Result<Option<&'static str>, ProbeFailure>>,
 ) -> (ProbeEntry, bool) {
     match future.await {
         Ok(note) => match expectation {
             Expectation::Deny => {
-                let denied = requirement
+                let denied = probe
+                    .requirement
                     .checks()
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join("; ");
                 (
-                    fail_entry(
-                        scope,
-                        name,
-                        api,
-                        requirement,
+                    probe.failed(
                         ProbeFailure::local(format!(
                             "operation succeeded but the provided policy denies {denied}"
                         )),
@@ -429,36 +441,23 @@ async fn run_statement_probe(
                     true,
                 )
             }
-            _ => (pass_entry(scope, name, api, requirement, note), true),
+            _ => (probe.passed(note), true),
         },
         Err(mut failure) => {
             redact_failure(key, &mut failure);
             if is_feature_disabled(&failure) {
                 return (
-                    ProbeEntry::Skipped {
-                        scope,
-                        name,
-                        reason: "server has legacy statements or system views disabled",
-                    },
+                    probe.skipped("server has legacy statements or system views disabled"),
                     false,
                 );
             }
             if expectation == Expectation::Deny && is_forbidden(&failure) {
                 return (
-                    pass_entry(
-                        scope,
-                        name,
-                        api,
-                        requirement,
-                        Some("denied by the provided policy as expected"),
-                    ),
+                    probe.passed(Some("denied by the provided policy as expected")),
                     false,
                 );
             }
-            (
-                fail_entry(scope, name, api, requirement, failure, None),
-                false,
-            )
+            (probe.failed(failure, None), false)
         }
     }
 }
@@ -690,12 +689,26 @@ impl ProbeContext<'_> {
         )
     }
 
+    fn transform_statement(&self) -> String {
+        format!(
+            "SELECT NOW() AS time, $0['service']::string AS service, $0['name']::string AS name, $0['message']::string AS message, $0['var']::object AS var INSERT INTO {}",
+            self.target
+        )
+    }
+
     fn transform_ingest_body(&self) -> String {
         json!({
             "data": {"format": "json", "rows": self.event("transform").to_string()},
-            "statement": format!("SELECT NOW() AS time, $0['service']::string AS service, $0['name']::string AS name, $0['message']::string AS message, $0['var']::object AS var INSERT INTO {}", self.target),
+            "statement": self.transform_statement(),
         })
         .to_string()
+    }
+
+    fn read_insert_sql(&self) -> String {
+        format!(
+            "FROM {} WHERE var['run_id']::string = '{}' SELECT time, service, name, message, var LIMIT 1 INSERT INTO {}",
+            self.target, self.run_id_str, self.target
+        )
     }
 
     fn resolve_schema_view(
@@ -731,10 +744,13 @@ impl ProbeContext<'_> {
         let expectation = spec.requirement.expectation(self.config.policy.as_ref());
         run_statement_probe(
             &self.config.api_key,
-            scope,
-            spec.name,
-            spec.api,
-            &spec.requirement,
+            Probe {
+                scope,
+                name: spec.name,
+                api: spec.api,
+                requirement: &spec.requirement,
+                statement: Some(&spec.sql),
+            },
             expectation,
             self.backend.statement(&spec.sql, spec.action),
         )
@@ -752,10 +768,38 @@ impl ProbeContext<'_> {
         let expectation = requirement.expectation(self.config.policy.as_ref());
         run_probe(
             &self.config.api_key,
-            scope,
-            name,
-            api,
-            &requirement,
+            Probe {
+                scope,
+                name,
+                api,
+                requirement: &requirement,
+                statement: None,
+            },
+            expectation,
+            future,
+        )
+        .await
+    }
+
+    async fn probe_with_statement<T>(
+        &self,
+        scope: ProbeScope,
+        name: &'static str,
+        api: &str,
+        requirement: Requirement,
+        statement: &str,
+        future: impl Future<Output = Result<T, ProbeFailure>>,
+    ) -> (ProbeEntry, Option<T>) {
+        let expectation = requirement.expectation(self.config.policy.as_ref());
+        run_probe(
+            &self.config.api_key,
+            Probe {
+                scope,
+                name,
+                api,
+                requirement: &requirement,
+                statement: Some(statement),
+            },
             expectation,
             future,
         )
@@ -910,12 +954,14 @@ impl ProbeContext<'_> {
             entries.push(ProbeEntry::Skipped {
                 scope: Write,
                 name: "dependent catalog checks",
+                statement: None,
                 reason: "probe table create did not succeed",
             });
             if read_scratch_view {
                 entries.push(ProbeEntry::Skipped {
                     scope: ReadWrite,
                     name: "catalog view get",
+                    statement: None,
                     reason: "probe table create did not succeed",
                 });
             }
@@ -979,17 +1025,19 @@ impl ProbeContext<'_> {
             return ProbeEntry::Skipped {
                 scope: ProbeScope::Readonly,
                 name: "statement lookup from another key is hidden",
+                statement: Some("SELECT 1 AS ready".to_owned()),
                 reason: "SCOPEDB_OTHER_API_KEY is not set",
             };
         };
         let requirement = Requirement::note(
             "statement ownership is built in by key (principal); another key receives 404",
         );
-        self.probe_simple(
+        self.probe_with_statement(
             ProbeScope::Readonly,
             "statement lookup from another key is hidden",
             "POST /v1/statements → GET /v1/statements/{id}",
             requirement,
+            "SELECT 1 AS ready",
             async {
                 let id = self
                     .backend
@@ -1010,17 +1058,19 @@ impl ProbeContext<'_> {
             return ProbeEntry::Skipped {
                 scope: ProbeScope::Readonly,
                 name: "statement cancel from another key is hidden",
+                statement: Some("SELECT 1 AS ready".to_owned()),
                 reason: "SCOPEDB_OTHER_API_KEY is not set",
             };
         };
         let requirement = Requirement::note(
             "statement ownership is built in by key (principal); another key receives 404",
         );
-        self.probe_simple(
+        self.probe_with_statement(
             ProbeScope::Readonly,
             "statement cancel from another key is hidden",
             "POST /v1/statements → POST /v1/statements/{id}/cancel",
             requirement,
+            "SELECT 1 AS ready",
             async {
                 let id = self
                     .backend
@@ -1068,13 +1118,11 @@ impl ProbeContext<'_> {
         let legacy = self.legacy_append_path();
         let legacy_api = format!("POST /{legacy}");
         let legacy_body = format!("{}\n", self.event("legacy"));
+        let ingest_statement = self.transform_statement();
         let ingest_body = self.transform_ingest_body();
         let insert_sql = self.insert_sql("insert");
         let cancel_sql = self.insert_sql("cancel");
-        let read_insert_sql = format!(
-            "FROM {} WHERE var['run_id']::string = '{}' SELECT time, service, name, message, var LIMIT 1 INSERT INTO {}",
-            self.target, self.run_id_str, self.target
-        );
+        let read_insert_sql = self.read_insert_sql();
 
         let append_and_read_insert = Box::pin(async {
             let append_entry = {
@@ -1140,11 +1188,12 @@ impl ProbeContext<'_> {
 
         let transform_ingest = Box::pin(async {
             let _permit = sem.acquire().await.expect("semaphore open");
-            self.probe_simple(
+            self.probe_with_statement(
                 Write,
                 "transform ingest",
                 "POST /v1/ingest",
                 Requirement::new([(Action::DataWrite, self.target_resource())]),
+                &ingest_statement,
                 self.backend.raw_request(
                     "POST",
                     "v1/ingest",
@@ -1227,12 +1276,13 @@ impl ProbeContext<'_> {
             action: Finish,
         };
         let (create_entry, ok) = self.probe_stmt(Write, &create_spec, sem).await;
+        let drop_sql = format!("DROP TABLE {ddl}");
         let drop_entry = if ok {
             let drop_spec = StatementSpec {
                 name: "DDL DROP TABLE probe table",
                 api: "POST /v1/statements",
                 requirement: ddl_requirement(),
-                sql: format!("DROP TABLE {ddl}"),
+                sql: drop_sql,
                 action: Finish,
             };
             self.probe_stmt(Write, &drop_spec, sem).await.0
@@ -1240,6 +1290,7 @@ impl ProbeContext<'_> {
             ProbeEntry::Skipped {
                 scope: Write,
                 name: "DDL DROP TABLE probe table",
+                statement: Some(drop_sql),
                 reason: "create did not succeed",
             }
         };
@@ -1338,12 +1389,14 @@ impl ProbeContext<'_> {
                 entries.push(ProbeEntry::Skipped {
                     scope: ReadWrite,
                     name: "catalog view get",
+                    statement: None,
                     reason: "probe view create did not succeed",
                 });
             }
             entries.push(ProbeEntry::Skipped {
                 scope: Write,
                 name: "catalog delete probe view",
+                statement: None,
                 reason: "probe view create did not succeed",
             });
         }
@@ -1381,6 +1434,7 @@ impl ProbeContext<'_> {
                         None => ProbeEntry::Skipped {
                             scope: ProbeScope::Readonly,
                             name: "catalog view get",
+                            statement: None,
                             reason: "no usable view in schema",
                         },
                     };
@@ -1487,12 +1541,14 @@ impl ProbeContext<'_> {
                             let mut skipped = vec![ProbeEntry::Skipped {
                                 scope: ProbeScope::Writeonly,
                                 name: "dependent catalog checks",
+                                statement: None,
                                 reason: "probe table create did not succeed",
                             }];
                             if read_scratch_view {
                                 skipped.push(ProbeEntry::Skipped {
                                     scope: ProbeScope::ReadWrite,
                                     name: "catalog view get",
+                                    statement: None,
                                     reason: "probe table create did not succeed",
                                 });
                             }
@@ -1614,6 +1670,7 @@ impl ProbeContext<'_> {
                 spec.name,
                 spec.api,
                 spec.requirement,
+                &spec.sql,
                 self.backend.statement(&spec.sql, spec.action),
             )
             .await;
@@ -1655,7 +1712,7 @@ impl ProbeContext<'_> {
             )
             .await;
         } else if mode == TestMode::Readonly {
-            rec.skip(Read, "catalog view get", "no usable view in schema");
+            rec.skip(Read, "catalog view get", None, "no usable view in schema");
         }
 
         let table = CatalogResource::Table(&self.config.table);
@@ -1788,11 +1845,13 @@ impl ProbeContext<'_> {
             ),
         )
         .await;
-        rec.run(
+        let transform_statement = self.transform_statement();
+        rec.run_with_statement(
             Write,
             "transform ingest",
             "POST /v1/ingest",
             write_target(),
+            Some(&transform_statement),
             self.backend.raw_request(
                 "POST",
                 "v1/ingest",
@@ -1801,21 +1860,24 @@ impl ProbeContext<'_> {
         )
         .await;
 
+        let insert_sql = self.insert_sql("insert");
         rec.run_statement(
             Write,
             "ScopeQL INSERT without table read",
             "POST /v1/statements",
             write_target(),
-            self.backend.statement(&self.insert_sql("insert"), Finish),
+            &insert_sql,
+            self.backend.statement(&insert_sql, Finish),
         )
         .await;
+        let cancel_sql = self.insert_sql("cancel");
         rec.run_statement(
             Write,
             "submit and cancel write statement",
             "POST /v1/statements → POST /v1/statements/{id}/cancel",
             write_target().with_note("same key for cancel (statement ownership)"),
-            self.backend
-                .statement(&self.insert_sql("cancel"), StatementAction::Cancel),
+            &cancel_sql,
+            self.backend.statement(&cancel_sql, StatementAction::Cancel),
         )
         .await;
 
@@ -1823,14 +1885,16 @@ impl ProbeContext<'_> {
         let ddl_requirement = || {
             Requirement::note("requires legacy statements enabled (outside access-policy scope)")
         };
+        let create_sql = format!("CREATE TABLE {ddl} (id int, note string)");
+        let drop_sql = format!("DROP TABLE {ddl}");
         if rec
             .run_statement(
                 Write,
                 "DDL CREATE TABLE probe table",
                 "POST /v1/statements",
                 ddl_requirement(),
-                self.backend
-                    .statement(&format!("CREATE TABLE {ddl} (id int, note string)"), Finish),
+                &create_sql,
+                self.backend.statement(&create_sql, Finish),
             )
             .await
         {
@@ -1839,13 +1903,15 @@ impl ProbeContext<'_> {
                 "DDL DROP TABLE probe table",
                 "POST /v1/statements",
                 ddl_requirement(),
-                self.backend.statement(&format!("DROP TABLE {ddl}"), Finish),
+                &drop_sql,
+                self.backend.statement(&drop_sql, Finish),
             )
             .await;
         } else {
             rec.skip(
                 Write,
                 "DDL DROP TABLE probe table",
+                Some(&drop_sql),
                 "create did not succeed",
             );
         }
@@ -1870,12 +1936,14 @@ impl ProbeContext<'_> {
             rec.skip(
                 Write,
                 "dependent catalog checks",
+                None,
                 "probe table create did not succeed",
             );
             if read_scratch_view {
                 rec.skip(
                     ReadWrite,
                     "catalog view get",
+                    None,
                     "probe table create did not succeed",
                 );
             }
@@ -1943,12 +2011,14 @@ impl ProbeContext<'_> {
                 rec.skip(
                     ReadWrite,
                     "catalog view get",
+                    None,
                     "probe view create did not succeed",
                 );
             }
             rec.skip(
                 Write,
                 "catalog delete probe view",
+                None,
                 "probe view create did not succeed",
             );
         }
@@ -2057,6 +2127,7 @@ pub async fn run_permission_tests(
                 .await;
         }
         if mode == TestMode::All {
+            let read_insert_sql = ctx.read_insert_sql();
             rec.run_statement(
                 ProbeScope::ReadWrite,
                 "ScopeQL read and insert a probe row",
@@ -2065,13 +2136,9 @@ pub async fn run_permission_tests(
                     (Action::DataRead, ctx.target_resource()),
                     (Action::DataWrite, ctx.target_resource()),
                 ]),
-                ctx.backend.statement(
-                    &format!(
-                        "FROM {} WHERE var['run_id']::string = '{}' SELECT time, service, name, message, var LIMIT 1 INSERT INTO {}",
-                        ctx.target, ctx.run_id_str, ctx.target
-                    ),
-                    StatementAction::Finish,
-                ),
+                &read_insert_sql,
+                ctx.backend
+                    .statement(&read_insert_sql, StatementAction::Finish),
             )
             .await;
         }
@@ -2102,29 +2169,40 @@ fn write_entry(out: &mut impl Write, entry: &ProbeEntry) -> io::Result<()> {
                     out,
                     "[PASS] [{}] {} ({})",
                     result.scope, result.name, result.api
-                ),
-                Some(failure) => {
-                    writeln!(
-                        out,
-                        "[FAIL] [{}] {} ({}) | needs: {} | {}",
-                        result.scope,
-                        result.name,
-                        result.api,
-                        result.required_permission,
-                        failure.summary
-                    )?;
-                    if !failure.detail.is_empty() && failure.detail != failure.summary {
-                        writeln!(out, "       detail: {}", failure.detail)?;
-                    }
-                    Ok(())
-                }
+                )?,
+                Some(failure) => writeln!(
+                    out,
+                    "[FAIL] [{}] {} ({}) | needs: {} | {}",
+                    result.scope,
+                    result.name,
+                    result.api,
+                    result.required_permission,
+                    failure.summary
+                )?,
             }
+            if let Some(statement) = &result.statement {
+                writeln!(out, "       statement: {statement}")?;
+            }
+            if let Some(failure) = &result.failure
+                && !failure.detail.is_empty()
+                && failure.detail != failure.summary
+            {
+                writeln!(out, "       detail: {}", failure.detail)?;
+            }
+            Ok(())
         }
         ProbeEntry::Skipped {
             scope,
             name,
+            statement,
             reason,
-        } => writeln!(out, "[SKIP] [{scope}] {name} | {reason}"),
+        } => {
+            writeln!(out, "[SKIP] [{scope}] {name} | {reason}")?;
+            if let Some(statement) = statement {
+                writeln!(out, "       statement: {statement}")?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2267,4 +2345,47 @@ fn encode_segment(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(entry: &ProbeEntry) -> String {
+        let mut out = Vec::new();
+        write_entry(&mut out, entry).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn write_entry_prints_the_statement_below_each_probe() {
+        let requirement = Requirement::default();
+        let probe = Probe {
+            scope: ProbeScope::Readonly,
+            name: "query",
+            api: "POST /v1/statements",
+            requirement: &requirement,
+            statement: Some("SELECT 1 AS ready"),
+        };
+        assert_eq!(
+            write(&probe.passed(None)),
+            "[PASS] [readonly] query (POST /v1/statements)\n       statement: SELECT 1 AS ready\n"
+        );
+        assert_eq!(
+            write(&probe.failed(ProbeFailure::local("denied"), None)),
+            "[FAIL] [readonly] query (POST /v1/statements) | needs: no table policy required | denied\n       statement: SELECT 1 AS ready\n"
+        );
+        assert_eq!(
+            write(&probe.skipped("disabled")),
+            "[SKIP] [readonly] query | disabled\n       statement: SELECT 1 AS ready\n"
+        );
+        let no_statement = Probe {
+            statement: None,
+            ..probe
+        };
+        assert_eq!(
+            write(&no_statement.passed(None)),
+            "[PASS] [readonly] query (POST /v1/statements)\n"
+        );
+    }
 }
